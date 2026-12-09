@@ -591,6 +591,28 @@ function TextSize() {
  * its limit and, as the user chose (Decidir #130 «B»), uses them alone at the best moment.
  */
 type RechargeView = Record<string, { record?: { available: boolean; kinds?: string[]; left?: number; useBy?: string; seenAt: number; usedAt?: number; noneAt?: number }; decision: { action: string; why: string } }>
+/** 17-11: the user's standing permission per account (the same as in Primeros pasos, for whoever hid them). */
+function PermissionRow() {
+  const { state, toast, refresh } = useStore()
+  const perm = useAsync(() => api<{ text: string; accounts: Record<string, boolean> }>('permissionState'), [state?.refreshedAt?.agents])
+  if (!state || !perm.data) return null
+  const logged = state.agents.filter((a) => a.state !== 'baja' && a.state !== 'apartada' && a.identity.hasLogin)
+  if (!logged.length) return null
+  const missing = logged.filter((a) => !perm.data!.accounts[a.id])
+  const names = missing.map((a) => accName(a.id)).join(', ')
+  const give = () => {
+    if (!window.confirm(t('Se añadirá este texto a las instrucciones de {v0} (con copia de lo que había):\n\n{text}', { v0: names, text: perm.data!.text }))) return
+    void api('permissionSet', missing.map((a) => a.id)).then(() => { perm.reload(); refresh(); toast(t('Permiso puesto en {v0}: vale para las ventanas que se abran desde ahora', { v0: names })) }, (e: Error) => toast(e.message))
+  }
+  return (
+    <div className="flex items-center gap-4 flex-wrap">
+      <span className="w-44 c2">{t('Permiso permanente')}</span>
+      <span className="t-small c2 min-w-0 flex-1">{missing.length ? t('Falta en {v0}: se paran a preguntar cosas normales (instalar, compilar, probar).', { v0: names }) : t('Lo tienen todas: trabajan solas y solo preguntan lo delicado.')}</span>
+      {missing.length > 0 && <button className="btn btn-sm btn-primary" onClick={give}>{t('Dar el permiso')}</button>}
+    </div>
+  )
+}
+
 function RechargeSettings() {
   const { state, toast, now } = useStore()
   const v = useAsync(() => api<RechargeView>('recharges'), [state?.refreshedAt?.agents, Math.floor(now / 60_000)])
@@ -801,7 +823,10 @@ export function SettingsScreen() {
       <section className="mb-8">
         <SectionTitle title={t('Comportamiento')} />
         <div className="group p-5 flex flex-col gap-4">
-          <div className="flex items-center gap-4 flex-wrap"><span className="w-44 c2">{t('Si nadie contesta un «1. Yes / 2. No»')}</span><Segmented value={state.settings.awayPolicy ?? 'todo'} onChange={(v) => set({ awayPolicy: v })} options={[{ value: 'todo', label: t('Pulsar 1 (sí)') }, { value: 'seguro', label: t('Sí, menos lo arriesgado') }, { value: 'esperar', label: t('Esperarme') }]} /><span className="c3 t-small">{t('a los')}</span><Segmented value={String(state.settings.awayMinutes ?? 3)} onChange={(v) => set({ awayMinutes: Number(v) })} options={[{ value: '1', label: t('1 min') }, { value: '3', label: t('3 min') }, { value: '10', label: t('10 min') }]} /></div>
+          <div className="flex items-center gap-4 flex-wrap"><span className="w-44 c2">{t('Si nadie contesta un «1. Yes / 2. No»')}</span><Segmented value={state.settings.awayPolicy ?? 'todo'} onChange={(v) => set({ awayPolicy: v })} options={[{ value: 'todo', label: t('Pulsar el sí') }, { value: 'seguro', label: t('Sí, menos lo arriesgado') }, { value: 'esperar', label: t('Esperarme') }]} /><span className="c3 t-small">{t('a los')}</span><Segmented value={String(state.settings.awayMinutes ?? 3)} onChange={(v) => set({ awayMinutes: Number(v) })} options={[{ value: '1', label: t('1 min') }, { value: '3', label: t('3 min') }, { value: '10', label: t('10 min') }]} /></div>
+          <PermissionRow />
+          {/* 17-11: the bar of sections, essential (six and «Más») or all of them. */}
+          <div className="flex items-center gap-4 flex-wrap"><span className="w-44 c2">{t('Apartados en la barra')}</span><Segmented value={state.settings.menuMode ?? 'completo'} onChange={(v) => set({ menuMode: v })} options={[{ value: 'esencial', label: t('Lo esencial') }, { value: 'completo', label: t('Todos') }]} /><span className="t-small c3">{t('Lo esencial: Inicio, Decidir, Revisar, Chats, Tareas y Relevos; el resto, en «Más».')}</span></div>
           <div className="flex items-center gap-4"><span className="w-44 c2">{t('Reducir movimiento')}</span><Segmented value={state.settings.reduceMotion} onChange={(v) => set({ reduceMotion: v })} options={[{ value: 'system', label: t('Como el sistema') }, { value: 'on', label: t('Sí') }, { value: 'off', label: t('No') }]} /></div>
           {/* EV188: the guide of the app, again. */}
           <div className="flex items-center gap-4 flex-wrap"><span className="w-44 c2">{t('Guía de la app')}</span><button className="btn btn-sm" onClick={startTour}>{t('Ver la guía')}</button><span className="t-small c3">{t('Un minuto, pantalla a pantalla: qué es cada parte')}</span></div>

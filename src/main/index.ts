@@ -14,8 +14,9 @@ import { createRemote } from './remote'
 import { bringToFront, fontLine, fontPrefix, readScreen, typeKey, typeText } from './consoleTyper'
 import { LATEST_URL, updateFrom, type UpdateInfo } from '../core/updates'
 import { closePosixClaude, openTerminalWindow, writeTerminalScript, type TerminalJob } from './terminal'
+import { chatModeEnv, openMode, type ChatMode } from '../core/chatmode'
 import { attachView, detachView, dock, embeddedByPid, embeddedList, findEmbedded, forgetEmbedded, initEmbedded, inputEmbedded, keyEmbeddedId, killEmbedded, popOut, poppedIds, resizeEmbedded, startEmbedded, typeEmbeddedId } from './embedded'
-import { typedLine } from '../core/ptyproto'
+import { closableChat, typedLine } from '../core/ptyproto'
 import { asTasklist, fixPosixPathSoon, isMac, isWin, PROCESS_LIST, shQuote } from '../core/platform'
 import { markOpening, markTyped, noteStatus, pickNoteRoute, sentNotes, typedNoteText, type NoteRoute } from '../core/notes'
 import { t, tn, getLang, pickLang, setLang, locale } from '../core/i18n'
@@ -89,6 +90,7 @@ import { readHistory } from '../core/sessions'
 import { scanSkills, parseFind, parseList, pickSuggestions, projectToSearch, termsFor, skillsTally, mergeSkills, skillsStamp, type FoundSkill, type SkillInfo, type SkillsTally } from '../core/skills'
 import { englishTerms, hintStats, readGaps, readHints, repeatedSubjects } from '../core/skillgaps'
 import { SKILL_ID_RE, excludeFromGit, noteInstalled, noteRemoved, pickAutoInstall, readAuto } from '../core/skillauto'
+import { addPermission, hasPermission, permissionText } from '../core/permission'
 import { appendFileSync, cpSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { exec } from 'node:child_process'
@@ -287,7 +289,9 @@ function launcherFor(id: AccountId): string | undefined {
   return existsSync(f) ? f : undefined
 }
 
-function openTerminal(account: AccountId, cwd: string, args: string[], title: string, where?: 'ventana' | 'app'): void {
+/** `mode` (core/chatmode.ts, 24-11): one-off or autonomous, read by the stop hook inside that Claude; none: as before. */
+/** `auto` (EV216): opened by the app on its own (wheel, relay, dispatcher): only such a chat may be closed as a duplicate. */
+function openTerminal(account: AccountId, cwd: string, args: string[], title: string, where?: 'ventana' | 'app', mode?: ChatMode, auto?: boolean): void {
   const acc = service.accounts.find((a) => a.id === account)
   if (!acc) throw new Error(t('Cuenta desconocida'))
   if (!existsSync(cwd)) throw new Error(t('La carpeta no existe'))
@@ -300,9 +304,9 @@ function openTerminal(account: AccountId, cwd: string, args: string[], title: st
   // EV156: inside the app (Chats) when the user chose so; if that cannot start, its usual window, so nothing is lost.
   // Decidir #157 «A» (the user, 14-11): inside the app unless «En su ventana» is chosen in Chats.
   if ((where ?? service.settings.sessionsWhere ?? 'app') === 'app' && !process.env.PMC_SHOT_DIR) {
-    void openEmbedded(acc, cwd, args, title).catch((e) => {
+    void openEmbedded(acc, cwd, args, title, mode, auto).catch((e) => {
       service.log(`terminal de la app: ${(e as Error).message}; se abre en su ventana`)
-      try { openTerminal(account, cwd, args, title, 'ventana') } catch (err) { service.log(`ventana: ${(err as Error).message}`) }
+      try { openTerminal(account, cwd, args, title, 'ventana', mode) } catch (err) { service.log(`ventana: ${(err as Error).message}`) }
     })
     return
   }
@@ -315,7 +319,7 @@ function openTerminal(account: AccountId, cwd: string, args: string[], title: st
   // and no tab is added. The app still types into it the same way (AttachConsole).
   const child = spawn('cmd.exe', ['/d', '/s', '/c', `start "${title.replace(/"/g, '')}" conhost.exe cmd.exe /k ${fontPrefix()}${cmdline}`], {
     cwd,
-    env: envFor(acc),
+    env: { ...envFor(acc), ...chatModeEnv(mode) },
     detached: true,
     windowsHide: false,
     windowsVerbatimArguments: true,
@@ -328,10 +332,10 @@ function openTerminal(account: AccountId, cwd: string, args: string[], title: st
  * EV156: a Claude inside the app (src/main/embedded.ts), the same program, account and folder as its window would have.
  * The account's own launcher (claude-accesos) always adds `--permission-mode auto`: so does this.
  */
-function openEmbedded(acc: AccountConfig, cwd: string, args: string[], title: string) {
+function openEmbedded(acc: AccountConfig, cwd: string, args: string[], title: string, mode?: ChatMode, auto?: boolean) {
   const full = launcherFor(acc.id) && !args.includes('--permission-mode') ? ['--permission-mode', 'auto', ...args] : args
   const project = service.projects.find((p) => isInside(cwd, p.root))
-  return startEmbedded({ file: findClaude(), args: full, cwd, env: envFor(acc), meta: { account: acc.id, projectId: project?.id, cwd, title, resume: args[0] === '--resume' ? args[1] : undefined } })
+  return startEmbedded({ file: findClaude(), args: full, cwd, env: { ...envFor(acc), ...chatModeEnv(mode) }, meta: { account: acc.id, projectId: project?.id, cwd, title, resume: args[0] === '--resume' ? args[1] : undefined, ...(auto ? { auto: true } : {}) } })
     .then((info) => { setTimeout(() => void service.refreshAgents(), 4000); return info })
 }
 
@@ -412,7 +416,7 @@ async function autoOpen(o: { account: AccountId; project: ProjectConfig; reason:
   const who = `Claude ${o.account.slice(6)}`
   const label = { relevo: 'Relevo', reparto: 'Reparto', arranque: 'Arranque', vuelta: 'Vuelta', reserva: 'Cuenta de reserva' }[o.reason]
   if (d.action === 'abrir') {
-    openTerminal(o.account, o.cwd, o.args, o.title)
+    openTerminal(o.account, o.cwd, o.args, o.title, undefined, 'autonomo', true)
     lastOpened[o.account] = now
     addEvent(service.db, { projectId: o.project.id, at: now, account: o.account, kind: 'relevo-app', title: t('{label}: Mission Control ha abierto a {who} en {name}', { label: label, who: who, name: o.project.name }), detail: d.why, source: 'Mission Control' })
   } else if (d.action === 'avisar') {
@@ -531,21 +535,23 @@ async function awayTick(): Promise<void> {
     if (answer === 'aceptar' && (seen ? !seen.key : !pend)) {
       if (!permissionUnsure.has(s.sessionId)) {
         permissionUnsure.add(s.sessionId)
-        addEvent(service.db, { projectId: s.projectId, at: now, account: a.id, kind: 'aviso', title: t('{id} espera algo que la app no contesta sola: mira su ventana', { id: a.id }), detail: seen && !seen.key ? seen.why : t('no se ve qué pide'), source: 'Mission Control' })
+        addEvent(service.db, { projectId: s.projectId, at: now, account: a.id, kind: 'aviso', title: t('{id} espera algo que la app no contesta sola: mira su ventana', { id: a.id }), detail: seen && 'why' in seen ? seen.why : t('no se ve qué pide'), source: 'Mission Control' })
         service.push()
       }
       continue
     }
     try {
       if (answer === 'aceptar') {
-        await typeKey(s.pid, '1')
+        // 17-11: the yes wherever it is: its number, or the arrows from the cursor and Intro (the folder trust check).
+        // Without a screen (an old console), the «1» as before, only for a real pending tool call (checked above).
+        for (const k of seen?.key ? seen.keys : ['1']) { await typeKey(s.pid, k); await new Promise((r) => setTimeout(r, 250)) }
         await new Promise((r) => setTimeout(r, 1500))
         let after: string | undefined
         try { after = await readScreen(s.pid) } catch { /* gone */ }
         const again = after != null ? yesOnScreen(after) : undefined
         const before = seen?.key ? seen : undefined
         const still = Boolean(before && again?.key && again.question === before.question && pendingToolUse(chatFile(s.cwd, s.sessionId)))
-        addEvent(service.db, { projectId: s.projectId, at: now, account: a.id, kind: 'aviso', title: t('{v0} (nadie contestó en {v1} min): {what}', { v0: still ? 'Pulsado 1, pero la pregunta sigue en pantalla' : 'Aceptado solo', v1: Math.round(wait / 60_000), what: what }), detail: before ? t('En pantalla: «{v0}»', { v0: before.question ?? '1. Yes' }) : undefined, source: 'Mission Control' })
+        addEvent(service.db, { projectId: s.projectId, at: now, account: a.id, kind: 'aviso', title: t('{v0} (nadie contestó en {v1} min): {what}', { v0: still ? 'Pulsado el sí, pero la pregunta sigue en pantalla' : 'Aceptado solo', v1: Math.round(wait / 60_000), what: pend ? what : before?.question?.slice(0, 160) ?? what }), detail: before ? t('En pantalla: «{v0}»', { v0: before.question ?? '1. Yes' }) : undefined, source: 'Mission Control' })
       } else if (answer === 'rechazar') {
         await typeKey(s.pid, 'esc')
         await new Promise((r) => setTimeout(r, 800))
@@ -658,15 +664,19 @@ async function refreshAgentsEverywhere(): Promise<void> {
   if (service.settings.agentsVersion === version || process.env.PMC_SHOT_DIR) return
   // One project per step, with the window's calls in between (all four at once took 651 ms, 13-11).
   for (const p of [...service.projects]) {
+    // 17-11: every copy of the project, not only the one whose relay is newest (the game project's «rachas», where its Claudes
+    // work, kept the old mission-control skill); copies of a moment in %TEMP% are left alone.
+    const copies = [...new Set([workCopy(p)?.path ?? p.root, p.root, ...p.copies.map((c) => c.path)])].filter((d) => existsSync(d) && !d.toLowerCase().startsWith(tmpdir().toLowerCase()))
+    for (const copy of copies) {
     await new Promise<void>((r) => setImmediate(r))
-    const copy = workCopy(p)?.path ?? p.root
     const t0 = performance.now()
     try {
       const done = refreshMarkedAgents(copy, detectProfile(copy).agents)
       const ms = performance.now() - t0
       if (ms > 80) service.log(`lento: subagentes (${p.id}) ${Math.round(ms)} ms`)
-      if (done.length) addEvent(service.db, { projectId: p.id, at: Date.now(), kind: 'proyecto', title: t('Ayudantes de los Claude puestos al día con la versión {version}: {v0}', { version: version, v0: done.map((f) => f.replace(/^\.claude\/agents\/|\.md$/g, '')).join(', ') }), detail: t('En {copy}. Quien trabaje allí lo guarda en su próximo commit.', { copy: copy }), source: 'Mission Control' })
+      if (done.length) addEvent(service.db, { projectId: p.id, at: Date.now(), kind: 'proyecto', title: t('Ayudantes de los Claude puestos al día con la versión {version}: {v0}', { version: version, v0: done.map((f) => f.replace(/^\.claude\/(agents|skills)\/|\/SKILL\.md$|\.md$/g, '')).join(', ') }), detail: t('En {copy}. Quien trabaje allí lo guarda en su próximo commit.', { copy: copy }), source: 'Mission Control' })
     } catch (e) { service.log(`subagentes de ${p.name}: ${(e as Error).message}`) }
+    }
   }
   service.setSettings({ agentsVersion: version })
 }
@@ -768,9 +778,10 @@ function closeClaudeWindow(pid: number): void {
  * claude-accesos. Never anything that is not a Claude launcher's cmd.
  */
 function closeIdleWindow(pid: number, byHandToo = false): Promise<boolean> {
-  // EV156: a Claude inside the app has no console window: its terminal is closed (always one the app opened).
+  // EV156: a Claude inside the app has no console window: its terminal is closed. EV216: as a duplicate, only one the app
+  // opened on its own; one the user opened in Chats, or a Claude with `pmc abre`, is the user's (as a window by hand).
   const inApp = embeddedByPid(pid)
-  if (inApp) return killEmbedded(inApp.id).catch(() => false)
+  if (inApp) return closableChat(inApp.meta, byHandToo) ? killEmbedded(inApp.id).catch(() => false) : Promise.resolve(false)
   if (!isWin) return closePosixClaude(pid, byHandToo)
   const mine = byHandToo ? '' : ` -and $q.CommandLine -match 'Mission Control'`
   const ps = `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${Math.floor(pid)}"; if ($p) { $q = Get-CimInstance Win32_Process -Filter "ProcessId=$($p.ParentProcessId)"; if ($q -and $q.Name -eq 'cmd.exe' -and $q.CommandLine -match 'claude-accesos'${mine}) { $q.ProcessId } }`
@@ -2034,14 +2045,16 @@ const api: Record<string, Handler> = {
     })
   },
   /** A new Claude inside the app, in a project (its work copy, as «Poner a trabajar»), with a first message or none. */
-  embedNew: async (account: AccountId, projectId: string, text?: string) => {
+  /** 24-11: «Abrir chat» is a one-off (it ends when done); «Abrir chat autónomo» works the project's queue. */
+  embedNew: async (account: AccountId, projectId: string, text?: string, mode?: ChatMode) => {
     const p = service.project(projectId)
     const acc = service.accounts.find((a) => a.id === account)
     if (!p || !acc) throw new Error(t('Proyecto desconocido'))
     const cwd = workCopy(p)?.path ?? p.root
     const first = text ? typedLine(text) : ''
     ensureTrusted(claudeJsonOf(acc), [cwd])
-    const info = await openEmbedded(acc, cwd, first ? [first] : [], `Claude ${account.slice(6)} · ${p.name}`)
+    const how: ChatMode = mode === 'autonomo' ? 'autonomo' : 'suelto'
+    const info = await openEmbedded(acc, cwd, first ? [first] : [], `Claude ${account.slice(6)} · ${p.name}${how === 'autonomo' ? ` · ${t('autónomo')}` : ''}`, how)
     addEvent(service.db, { projectId, at: Date.now(), account, kind: 'sesion', title: t('Has abierto a Claude {v0} dentro de la app', { v0: account.slice(6) }), source: 'Mission Control' })
     service.push()
     return info
@@ -2294,7 +2307,7 @@ const api: Record<string, Handler> = {
   /** 14-11 (the user: «debería instalarse solo… o que dé la opción ahí en comprobación de instalar con un click»). */
   installTool: async (tool: 'claude' | 'git' | 'node') => { await installTool(tool); healthCache = undefined; return true },
   /** A newer version on GitHub, if there is one (core/updates.ts); `check` asks GitHub again now. */
-  updateInfo: async (check?: boolean) => { if (check) await checkUpdate(); return { current: app.getVersion(), update } },
+  updateInfo: async (check?: boolean) => { if (check) await checkUpdate(); return { current: app.getVersion(), update, capture: Boolean(process.env.PMC_SHOT_DIR) } },
   /** Opens the installer of the new version for this system (or its page) in the browser. */
   openUpdate: async () => { if (update) await shell.openExternal(update.download ?? update.page); return Boolean(update) },
   /**
@@ -2369,6 +2382,22 @@ const api: Record<string, Handler> = {
     }, 30_000)
     timer.unref()
     return true
+  },
+  /** 17-11: which accounts have the user's standing permission in their CLAUDE.md, and its text (Primeros pasos shows it). */
+  permissionState: () => ({
+    text: permissionText(),
+    accounts: Object.fromEntries(service.accounts.map((a) => [a.id, hasPermission(envFor(a).CLAUDE_CONFIG_DIR ?? (a.configDir || join(homedir(), '.claude')))]))
+  }),
+  /** 17-11: puts it in those accounts, on the user's click (with a copy of each file); the sessions opened from now read it. */
+  permissionSet: (ids: AccountId[]) => {
+    const put: string[] = []
+    for (const a of service.accounts.filter((x) => ids.includes(x.id))) {
+      const dir = envFor(a).CLAUDE_CONFIG_DIR ?? (a.configDir || join(homedir(), '.claude'))
+      if (addPermission(dir) === 'puesto') put.push(a.id)
+    }
+    if (put.length) addEvent(service.db, { projectId: service.projects[0]?.id ?? '', at: Date.now(), kind: 'relevo-app', title: t('Permiso permanente puesto en {v0}: trabajan solos y solo preguntan lo delicado', { v0: put.map((x) => 'Claude ' + x.slice(6)).join(', ') }), detail: t('En el CLAUDE.md de cada cuenta, con una copia de lo que había al lado (.bak-permiso). Vale para las ventanas que se abran desde ahora.'), source: 'Mission Control' })
+    service.push()
+    return api.permissionState()
   },
   hooksInstall: (account: AccountId) => {
     const acc = service.accounts.find((a) => a.id === account)
@@ -2724,7 +2753,7 @@ const api: Record<string, Handler> = {
     const model = modelArgs(next?.model, (service.settings.noFable ?? []).includes(account))
     // EV101: and the effort (medium for mechanical work, the account's own for the rest).
     const effort = effortArgs(next?.model)
-    openTerminal(account, cwd, ['--permission-mode', 'auto', ...model, ...effort, 'sigue'], `${account} · ${p.name} · ${copy?.label ?? 'principal'}${model.length ? ` · ${model[1]}` : ''}`)
+    openTerminal(account, cwd, ['--permission-mode', 'auto', ...model, ...effort, 'sigue'], `${account} · ${p.name} · ${copy?.label ?? 'principal'}${model.length ? ` · ${model[1]}` : ''}`, undefined, 'autonomo')
     const sched = service.settings.schedules?.[account]
     const schedule = scheduleAfterLaunch(sched, projectId)
     let otherProject: string | undefined
@@ -2921,11 +2950,28 @@ const api: Record<string, Handler> = {
     await typeKey(live.pid, key)
     return true
   },
-  chatNew: (account: AccountId, projectId: string, text: string, where?: 'ventana' | 'app') => {
+  chatNew: (account: AccountId, projectId: string, text: string, where?: 'ventana' | 'app', mode?: ChatMode) => {
     const p = service.project(projectId)
     if (!p) throw new Error(t('Proyecto desconocido'))
-    openTerminal(account, p.root, [text.replace(/\s*\r?\n\s*/g, ' ')], `${account} · desde el móvil`, where === 'ventana' || where === 'app' ? where : undefined)
+    openTerminal(account, p.root, [text.replace(/\s*\r?\n\s*/g, ' ')], `${account} · desde el móvil`, where === 'ventana' || where === 'app' ? where : undefined, mode === 'autonomo' ? 'autonomo' : 'suelto')
     return true
+  },
+  /**
+   * EV214 (the user, 24-11 ~01:00: «que si yo hablo en cualquier pestaña, puedan coger lo que toque de su proyecto… si
+   * abrís otro chat, que se abra aquí dentro de la app, como tú, y no en una ventana aparte»): `pmc abre <proyecto>` from
+   * any Claude. A chat inside the app (Chats), in the project's work folder, so it starts with that project's CLAUDE.md,
+   * memory, agents, skills and hooks, and the request as its first message.
+   */
+  chatOpen: (account: AccountId, projectId: string, text: string, mode?: ChatMode) => {
+    const p = service.project(projectId)
+    if (!p) throw new Error(t('Proyecto desconocido'))
+    if (!service.accounts.some((a) => a.id === account)) throw new Error(t('Cuenta desconocida'))
+    const copy = workCopy(p)
+    const cwd = copy?.path ?? p.root
+    const how: ChatMode = mode === 'autonomo' || mode === 'suelto' ? mode : openMode(text || 'sigue', false)
+    openTerminal(account, cwd, ['--permission-mode', 'auto', (text || 'sigue').replace(/\s*\r?\n\s*/g, ' ')], `${account} · ${p.name} (pedido desde otra pestaña${how === 'autonomo' ? `, ${t('autónomo')}` : ''})`, 'app', how)
+    addEvent(service.db, { projectId: p.id, at: Date.now(), account, kind: 'relevo-app', title: t('Chat abierto en {name} desde otra pestaña', { name: p.name }), detail: cwd, source: 'Mission Control' })
+    return { cwd, project: p.name }
   },
   remoteStatus: () => remote.status(),
   remoteLogin: () => remote.login(),
@@ -3685,7 +3731,7 @@ app.whenReady().then(async () => {
   service.on('stop', autoRelay)
   service.on('stop-failure', autoWake)
   wheel = createWheel({
-    service, openTerminal, typeText, workCopy, lastOpened,
+    service, openTerminal: (a: AccountId, c: string, ar: string[], ti: string) => openTerminal(a, c, ar, ti, undefined, 'autonomo', true), typeText, workCopy, lastOpened,
     reserveBusy,
     staleWindows: () => (api.staleWindows() as { sessionId: string }[]) ?? [],
     reopenWindow: (account, sessionId, prompt) => api.reopenWindow(account, sessionId, prompt) as Promise<unknown>,
@@ -3812,6 +3858,8 @@ app.whenReady().then(async () => {
   setInterval(() => { try { if (expireDecisions(service.db, service.projects).length) service.push() } catch (e) { service.log(`decisiones vencidas: ${(e as Error).message}`) } }, 60_000).unref()
   void setupTray()
   startUpdateChecks()
+  // 17-11: the bar of a new install shows «Lo esencial» (six sections and «Más»); an app already in use keeps them all.
+  if (!service.settings.menuMode && !process.env.PMC_SHOT_DIR) service.setSettings({ menuMode: service.projects.length ? 'completo' : 'esencial' })
   setTimeout(offerMissingTools, 30_000).unref()
   setTimeout(() => void autoSkillSearch(), 5 * 60_000).unref()
   setInterval(() => void autoSkillSearch(), 3600_000).unref()

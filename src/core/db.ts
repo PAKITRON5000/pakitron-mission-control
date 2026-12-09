@@ -123,6 +123,12 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE decisions ADD COLUMN default_choice TEXT;
   ALTER TABLE decisions ADD COLUMN wait_until INTEGER;
+  `,
+  // 9 (17-11): the session (window) that asked in Decidir, and the one an instruction is for: #184's answer was taken by
+  // another session of the same account that opened meanwhile (a program of the project starting Claude), not by it
+  `
+  ALTER TABLE decisions ADD COLUMN asked_session TEXT;
+  ALTER TABLE instructions ADD COLUMN session TEXT;
   `
 ]
 

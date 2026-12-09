@@ -219,8 +219,24 @@ export interface TranscriptTail {
   /** When the last reply was a usage-limit message: when it came and the reset the API gave with it. */
   limit?: LimitHit
   lastAssistantText?: string
+  /**
+   * EV215: the last reply was a usage-limit message right after a message the user typed: nothing has answered it yet
+   * (22-11 00:13: the user asked Claude 6 something, the limit answered, the wheel closed that window and later gave the
+   * turn in a new one: the request was lost for three days).
+   */
+  unanswered?: boolean
+  /** The newest message of the conversation is one the user typed (to tell `unanswered` when only new lines are read). */
+  endsWithPrompt?: boolean
   size: number
   mtime: number
+}
+
+/** A message the user typed (not a tool result, not a subagent's, not one of Mission Control's own notices). */
+function typedPrompt(j: any): boolean {
+  if (j.type !== 'user' || j.isSidechain || j.isMeta) return false
+  const c = j.message?.content
+  const text = typeof c === 'string' ? c : Array.isArray(c) && !c.some((x: any) => x?.type === 'tool_result') ? c.filter((x: any) => x?.type === 'text').map((x: any) => x.text).join(' ') : undefined
+  return Boolean(text?.trim()) && !text!.trimStart().startsWith('<') && !/Mission Control · /.test(text!.slice(0, 300))
 }
 
 function readTail(file: string, bytes: number): { text: string; size: number; mtime: number } {
@@ -239,8 +255,8 @@ function readTail(file: string, bytes: number): { text: string; size: number; mt
 /** `parsedTo`: the byte just after the last whole line read (a line still being written is read next time). */
 const tailCache = new Map<string, { mtime: number; size: number; parsedTo: number; tail: TranscriptTail }>()
 
-interface TailSeen { title: boolean; prompt: boolean; act: boolean; branch: boolean; cwd: boolean; assistant: boolean }
-const unseen = (): TailSeen => ({ title: false, prompt: false, act: false, branch: false, cwd: false, assistant: false })
+interface TailSeen { title: boolean; prompt: boolean; act: boolean; branch: boolean; cwd: boolean; assistant: boolean; newest: boolean; before: boolean }
+const unseen = (): TailSeen => ({ title: false, prompt: false, act: false, branch: false, cwd: false, assistant: false, newest: false, before: false })
 
 /** Lines from the newest back: each field takes the newest value there (the first found); `seen` says which were found. */
 function scanTail(lines: string[], tail: TranscriptTail, seen: TailSeen): void {
@@ -261,8 +277,14 @@ function scanTail(lines: string[], tail: TranscriptTail, seen: TailSeen): void {
       if (!seen.act && Number.isFinite(t)) { seen.act = true; tail.lastActivityAt = t }
       if (!seen.branch && j.gitBranch) { seen.branch = true; tail.branch = j.gitBranch }
       if (!seen.cwd && j.cwd) { seen.cwd = true; tail.cwd = j.cwd }
+      if (!j.isSidechain) {
+        if (!seen.newest) { seen.newest = true; tail.endsWithPrompt = typedPrompt(j) || undefined }
+        // EV215: the message just before the newest reply: one the user typed, when that reply was a usage limit.
+        if (seen.assistant && !seen.before) { seen.before = true; tail.unanswered = (tail.rateLimited && !tail.noCredit && typedPrompt(j)) || undefined }
+      }
       if (j.type === 'assistant' && !seen.assistant && !j.isSidechain) {
         seen.assistant = true
+        tail.unanswered = undefined
         tail.model = j.message?.model
         tail.noCredit = j.error === 'billing_error' || /"error":"billing_error"/.test(l) || undefined
         tail.rateLimited = j.error === 'rate_limit' || /"error":"rate_limit"/.test(l) || Boolean(tail.noCredit)
@@ -276,7 +298,7 @@ function scanTail(lines: string[], tail: TranscriptTail, seen: TailSeen): void {
         tail.lastPrompt = j.message.content.slice(0, 400)
       }
     }
-    if (seen.assistant && seen.title && seen.prompt && seen.branch) break
+    if (seen.assistant && seen.before && seen.title && seen.prompt && seen.branch) break
   }
 }
 
@@ -303,7 +325,10 @@ export function readTranscriptTail(file: string): TranscriptTail | undefined {
     const buf = readRange(file, c.parsedTo, st.size)
     const end = buf.lastIndexOf(10)
     const tail: TranscriptTail = { ...c.tail, size: st.size, mtime: st.mtimeMs }
-    if (end >= 0) scanTail(buf.subarray(0, end).toString('utf8').split('\n'), tail, unseen())
+    const seen = unseen()
+    if (end >= 0) scanTail(buf.subarray(0, end).toString('utf8').split('\n'), tail, seen)
+    // EV215: a new reply whose message before it was read last time: what that one was is kept in endsWithPrompt.
+    if (seen.assistant && !seen.before) tail.unanswered = (tail.rateLimited && !tail.noCredit && c.tail.endsWithPrompt) || undefined
     if (tail.model === '<synthetic>') tail.model = undefined
     tailCache.set(file, { mtime: st.mtimeMs, size: st.size, parsedTo: c.parsedTo + end + 1, tail })
     return tail

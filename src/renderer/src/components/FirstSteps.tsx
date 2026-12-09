@@ -3,7 +3,7 @@
 // the one button that does it. Shown on Inicio while there is no project, or while a step is missing until the user
 // hides it; with everything done it does not show at all.
 import { t } from '../../../core/i18n'
-import { Check, Eye, FolderPlus, Gauge, Repeat, Users } from 'lucide-react'
+import { Check, Eye, FolderPlus, Gauge, Repeat, ShieldCheck, Users } from 'lucide-react'
 import type { ReactNode } from 'react'
 import { useStore, useAsync } from '../lib/store'
 import { api } from '../lib/api'
@@ -52,10 +52,13 @@ export function FirstSteps() {
   const candidates = useAsync(() => api<{ root: string; name: string; prompts: number }[]>('projectCandidates'), [state?.projects.length])
   const wheels = useAsync(() => api<Record<string, { chain: RelayChain }>>('chains'), [state?.refreshedAt?.agents, JSON.stringify(state?.settings.relayChains ?? {}), state?.projects.length])
   const setup = useClaudeSetup()
+  // 17-11: the user's standing permission in each account (core/permission.ts), read again with each reading of them.
+  const perm = useAsync(() => api<{ text: string; accounts: Record<string, boolean> }>('permissionState'), [state?.refreshedAt?.agents])
   if (!state) return null
   const usable = state.agents.filter((a) => a.state !== 'baja' && a.state !== 'apartada')
   const logged = usable.filter((a) => a.identity.hasLogin)
   const blind = logged.filter((a) => !state.hooks?.[a.id])
+  const unpermitted = perm.data ? logged.filter((a) => !perm.data!.accounts[a.id]) : []
   const names = (list: { id: string }[]) => list.map((a) => accName(a.id)).join(', ')
   const project = state.projects.find((p) => p.id === state.activeProjectId) ?? state.projects[0]
   const wheelOn = Object.values(wheels.data ?? {}).some((w) => w.chain?.on && w.chain.order.length > 0)
@@ -80,6 +83,23 @@ export function FirstSteps() {
           ? t('La app aún no ve a {v0}: lo pone sola en unos minutos (guarda antes una copia de su configuración). Si no quieres esperar, actívalo ya.', { v0: names(blind) })
           : t('La app ve a {v0}: sabe cuándo empieza, para y escribe cada una.', { v0: names(logged) }),
       button: blind.length ? { label: t('Activarlo ya'), run: () => run(async () => { for (const a of blind) await api('hooksInstall', a.id) }, t('Activado en {v0}', { v0: names(blind) })) } : undefined
+    },
+    {
+      // 17-11 (the user: «sus claude se boostean por ello, gracias a la configuración que le damos»): without it, every
+      // Claude stops to ask for ordinary things (installing, building, testing) and work waits for the user.
+      key: 'permiso', icon: <ShieldCheck size={16} />, title: t('Que trabajen sin pararse a preguntar'), done: logged.length > 0 && Boolean(perm.data) && unpermitted.length === 0,
+      text: !logged.length
+        ? t('Cuando haya una cuenta: tu permiso permanente hace que tus Claude trabajen solos y solo te pregunten lo delicado.')
+        : unpermitted.length
+          ? t('Sin él, cada Claude se para a pedirte permiso para cosas normales (instalar, compilar, probar) y el trabajo espera. Con tu permiso permanente trabajan solos y solo te preguntan lo delicado: borrar lo que no se recupera, publicar fuera del PC, gastar dinero y tocar contraseñas. Se añade a las instrucciones de {v0}, con copia de lo que había.', { v0: names(unpermitted) })
+          : t('{v0} tienen tu permiso permanente: trabajan solos y solo te preguntan lo delicado.', { v0: names(logged) }),
+      button: unpermitted.length && perm.data ? {
+        label: t('Dar el permiso'),
+        run: () => {
+          if (!window.confirm(t('Se añadirá este texto a las instrucciones de {v0} (con copia de lo que había):\n\n{text}', { v0: names(unpermitted), text: perm.data!.text }))) return
+          return run(async () => { await api('permissionSet', unpermitted.map((a) => a.id)); perm.reload() }, t('Permiso puesto en {v0}: vale para las ventanas que se abran desde ahora', { v0: names(unpermitted) }))
+        }
+      } : undefined
     },
     {
       key: 'proyecto', icon: <FolderPlus size={16} />, title: t('Tu primer proyecto'), done: state.projects.length > 0,
@@ -112,7 +132,7 @@ export function FirstSteps() {
       <div className="flex items-start gap-3 flex-wrap">
         <div className="min-w-0 flex-1">
           <h2 className="t-title">{t('Primeros pasos')}</h2>
-          <div className="t-body c2 mt-1">{t('Cuatro cosas para que tus Claude trabajen solos y sin pisarse. La app ya ha mirado lo que hay: {done} de {length} {v0}.', { done: done, length: steps.length, v0: done === 1 ? t('hecha') : t('hechas') })}</div>
+          <div className="t-body c2 mt-1">{t('Lo que hace falta para que tus Claude trabajen solos y sin pisarse. La app ya ha mirado lo que hay: {done} de {length} {v0}.', { done: done, length: steps.length, v0: done === 1 ? t('hecha') : t('hechas') })}</div>
         </div>
         {state.projects.length > 0 && <button className="btn btn-ghost" onClick={() => void api('setSettings', { firstRunDone: true }).then(refresh)}>{t('Ocultar')}</button>}
       </div>

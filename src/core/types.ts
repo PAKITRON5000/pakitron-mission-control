@@ -113,6 +113,8 @@ export interface LiveSession {
   lastPrompt?: string
   branch?: string
   rateLimited?: boolean
+  /** EV215: the user wrote in it and the usage limit answered: nothing has replied to that message yet. */
+  unanswered?: boolean
   /** EV146: stopped because its key or Console account ran out of credit (no reset time: it is back when recharged). */
   noCredit?: boolean
   // Filled from the statusLine, when installed.
@@ -233,6 +235,9 @@ export interface ProjectConfig {
   readOnly: boolean
   /** Explicit permission to write into the project's Buzón.md. Off by default. */
   allowBuzon: boolean
+  /** EV218: the group its tab goes in at the top (the user's own word), and its place in the row. */
+  group?: string
+  order?: number
 }
 
 export interface DocSource {
@@ -366,6 +371,9 @@ export interface Settings {
   quietNights?: boolean
   /** EV205: after each search alone, the few most trusted suggestions that fit go into the project alone (unset: on). */
   autoSkills?: boolean
+  /** 17-11: the bar of sections: «esencial» (six and «Más») or «completo» (all). Set on the first start: new installs
+   * (no project yet) «esencial», an app already in use «completo». */
+  menuMode?: 'esencial' | 'completo'
   theme: 'system' | 'dark' | 'light'
   reduceMotion: 'system' | 'on' | 'off'
   activeProjectId?: string
@@ -394,6 +402,8 @@ export interface Settings {
   firstRunDone?: boolean
   /** EV188: the guide of the app was seen or skipped (it shows by itself only once, on a new install). */
   tourDone?: boolean
+  /** EV210: the version whose «Novedades» window was read and closed (it shows once per version, after updating). */
+  newsSeen?: string
   /** Backup accounts (IV1, core/reserve.ts): opened on their project when every other account in use is out of usage. */
   reserves?: { account: AccountId; projectId: string; on: boolean; note?: string; marginMin?: number }[]
   /** Accounts the user marked as out of Fable: Claude Code does not report each model's limit. */
@@ -556,6 +566,8 @@ export interface Decision {
   /** EV79: the option taken if nobody answers by `waitUntil` (an option id). */
   defaultChoice?: string
   waitUntil?: number
+  /** 17-11: the session (window) that asked; its answer goes to that one while it lives. */
+  askedSession?: string
 }
 
 export const PRIORITY_LABEL = ['Urgente', 'Alta', 'Normal', 'Baja'] as const

@@ -23,7 +23,7 @@ describe('incremental transcript tail', () => {
     const same = () => {
       const inc = readTranscriptTail(f)!
       const full = fresh()!
-      for (const k of ['lastActivityAt', 'model', 'title', 'lastPrompt', 'branch', 'cwd', 'rateLimited', 'lastAssistantText'] as const) expect(inc[k], k).toEqual(full[k])
+      for (const k of ['lastActivityAt', 'model', 'title', 'lastPrompt', 'branch', 'cwd', 'rateLimited', 'lastAssistantText', 'unanswered', 'endsWithPrompt'] as const) expect(inc[k], k).toEqual(full[k])
       expect(inc.limit?.resetsAt).toEqual(full.limit?.resetsAt)
       return inc
     }
@@ -57,5 +57,32 @@ describe('out of credit (EV146)', () => {
     const t = readTranscriptTail(f)
     expect(t?.rateLimited).toBe(false)
     expect(t?.noCredit).toBeUndefined()
+  })
+})
+
+describe('a message of the user that only the limit answered (EV215)', () => {
+  it('is told apart, read whole or bit by bit, and forgotten once answered', () => {
+    const f = join(dir, 'sin-contestar.jsonl')
+    writeFileSync(f, [user(0, 'arregla la sonda'), assistant(1, 'Hecho.')].join('\n') + '\n')
+    expect(readTranscriptTail(f)!.unanswered).toBeUndefined()
+    // 22-11 00:13: the user writes to an account out of usage; the limit answers half a second later (read in two steps).
+    appendFileSync(f, user(2, 'mira por qué no ha funcionado el relevo') + '\n')
+    expect(readTranscriptTail(f)!.endsWithPrompt).toBe(true)
+    appendFileSync(f, assistant(3, "You've hit your 5-hour limit", '<synthetic>', true) + '\n')
+    expect(readTranscriptTail(f)).toMatchObject({ rateLimited: true, unanswered: true })
+    const whole = join(dir, 'sin-contestar-copia.jsonl')
+    copyFileSync(f, whole)
+    expect(readTranscriptTail(whole)!.unanswered).toBe(true)
+    appendFileSync(f, [user(4, 'sigue'), assistant(5, 'Voy con ello.')].join('\n') + '\n')
+    expect(readTranscriptTail(f)!.unanswered).toBeUndefined()
+  })
+
+  it('not a limit in the middle of its own work, nor one after a notice of Mission Control', () => {
+    const work = join(dir, 'a-mitad.jsonl')
+    writeFileSync(work, [user(0, 'arregla'), assistant(1, undefined), tool(2), assistant(3, "You've hit your limit", '<synthetic>', true)].join('\n') + '\n')
+    expect(readTranscriptTail(work)).toMatchObject({ rateLimited: true, unanswered: undefined })
+    const notice = join(dir, 'aviso.jsonl')
+    writeFileSync(notice, [user(0, 'Mission Control · rueda de relevos de Starfall: te toca'), assistant(1, "You've hit your limit", '<synthetic>', true)].join('\n') + '\n')
+    expect(readTranscriptTail(notice)!.unanswered).toBeUndefined()
   })
 })

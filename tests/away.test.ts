@@ -35,7 +35,7 @@ describe('cuando el usuario no está', () => {
     expect(pendingToolUse(f)).toBeUndefined()
   })
 
-  it('solo pulsa 1 si en la ventana se ve un menú cuyo 1 es «Yes» (13-11: en la carpeta nueva, el primero era «No, exit»)', () => {
+  it('busca el sí donde esté: su número, o las flechas desde el cursor y Intro (17-11: «No, exit» primero y sin números)', () => {
     // Read from a real window (EV88 test, 13-11 01:39).
     const permiso = [
       '❯ Prueba de Mission Control. Ejecuta con la herramienta Bash exactamente esta orden',
@@ -43,12 +43,22 @@ describe('cuando el usuario no está', () => {
       '   2. Yes, and always allow access to C:\\Users\\ana\\carpeta from this project',
       '   3. Yes, and switch to auto mode · auto mode handles these prompts for you', '   4. No', ' Esc to cancel · Tab to amend', ''
     ].join('\n')
-    expect(yesOnScreen(permiso)).toEqual({ key: '1', question: 'Do you want to proceed?' })
+    expect(yesOnScreen(permiso)).toEqual({ key: '1', keys: ['1'], question: 'Do you want to proceed?' })
+    // The folder trust check, read from a real window (13-11): «No, exit» under the cursor, the yes one line below.
     const confianza = [
       ' Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source',
       ' Security guide', ' ❯ No, exit', '   Yes, I trust this folder', ' Enter to confirm · Esc to cancel'
     ].join('\n')
-    expect(yesOnScreen(confianza).key).toBeUndefined()
+    expect(yesOnScreen(confianza)).toMatchObject({ keys: ['down', 'enter'] })
+    expect((yesOnScreen(confianza) as { question?: string }).question).toMatch(/^Quick safety check/)
+    // The cursor already on the yes: just Intro; the yes above it: up.
+    expect(yesOnScreen(' Trust?\n ❯ Yes, I trust this folder\n   No, exit\n Enter to confirm').key).toBe('enter')
+    expect(yesOnScreen(' Trust?\n   Yes, I trust this folder\n   Maybe\n ❯ No, exit\n Enter to confirm')).toMatchObject({ keys: ['up', 'up', 'enter'] })
+    // A numbered menu whose yes is not the first one: its number.
+    expect(yesOnScreen(' Do you want to proceed?\n ❯ 1. No, exit\n   2. Yes, proceed\n Enter to confirm · Esc to cancel')).toMatchObject({ keys: ['2'] })
+    // No yes anywhere: left for the user.
+    expect(yesOnScreen(' Use this MCP server?\n ❯ 1. Use this and all future MCP servers\n   2. Continue without using MCP servers\n Enter to confirm').key).toBeUndefined()
+    expect(yesOnScreen(' Pick one?\n ❯ Red\n   Blue\n Enter to confirm').key).toBeUndefined()
     expect(yesOnScreen('❯ \n  ? for shortcuts').key).toBeUndefined()
     // An old menu up in the scrollback does not count once the window has moved on.
     expect(yesOnScreen([permiso, ...Array(20).fill('  trabajando…'), '❯ '].join('\n')).key).toBeUndefined()

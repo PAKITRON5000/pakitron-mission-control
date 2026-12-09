@@ -22,6 +22,17 @@ export interface PtyMeta {
   title: string
   /** The conversation it continues, when started with `--resume`. */
   resume?: string
+  /**
+   * EV216: opened by the app on its own (the wheel, a relay, the dispatcher), not by the user nor at a Claude's request
+   * (`pmc abre`): only these may be closed as a second window of the same account (25-11 16:40: the app closed Claude 1's
+   * chat in Starfall, the one the user opened for it and the one the wheel was about to give the turn to).
+   */
+  auto?: boolean
+}
+
+/** EV216: whether the app may close this chat inside it as idle or duplicate without the user's say (see `PtyMeta.auto`). */
+export function closableChat(meta: Pick<PtyMeta, 'auto'> | undefined, byHandToo: boolean): boolean {
+  return byHandToo || Boolean(meta?.auto)
 }
 
 export interface PtyInfo {

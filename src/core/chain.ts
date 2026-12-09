@@ -111,6 +111,21 @@ export const IDLE_HOLDER_MS = 8 * 60_000
 /** Above this share used an account is about to stop again: it is not given the turn. */
 export const CHAIN_FULL_PCT = 95
 
+/**
+ * EV216: a holder with usage that has done nothing for this long loses the turn to another account of the wheel already at
+ * work on the project (two calls to go on unanswered, at WAKE_EVERY_MS): the one working goes on instead of being told to wait.
+ */
+export const STALE_HOLDER_MS = 30 * 60_000
+
+/** EV216: how long the holder has done nothing at all (0 while it works or waits for the user anywhere, or when unknown). */
+export function holderIdleMs(m: ChainMember, chain: Pick<RelayChain, 'since'>, now: number): number {
+  if (m.workingHere || m.workingElsewhere || m.state === 'esperando' || m.state === 'trabajando') return 0
+  const last = Math.max(chain.since ?? 0, m.lastActiveAt ?? 0)
+  return last ? Math.max(0, now - last) : 0
+}
+
+const span = (ms: number) => ms < 90 * 60_000 ? t('{v0} min', { v0: Math.round(ms / 60_000) }) : t('{v0} h', { v0: Math.round(ms / 3600_000) })
+
 export type MemberStatus = 'turno' | 'lista' | 'sin-uso' | 'pausa' | 'fuera' | 'ocupada'
 
 export interface MemberView {
@@ -138,6 +153,17 @@ export function cannotTake(m: ChainMember | undefined, chain: Pick<RelayChain, '
 }
 
 /**
+ * EV215 (the user, 22-11 00:13: «justo antes te quedaba 1 % y la app no te ha lanzado… detectar que tú eres la única cuenta
+ * con créditos así que seguirás solo tú»): an account whose only obstacle is being above CHAIN_FULL_PCT. That mark keeps
+ * the turn from going to one about to stop again while another can take it; when none can, the wheel gives the turn to
+ * this one to use up what it has left instead of waiting hours (21-11 23:43: Claude 2 out for the week, Claude 6 at
+ * 99 % and nobody else: the wheel waited until 02:30).
+ */
+export function nearlyFull(m: ChainMember | undefined, chain: Pick<RelayChain, 'paused'>): boolean {
+  return Boolean(m) && usedTop(m!) >= CHAIN_FULL_PCT && !cannotTake({ ...m!, fiveUsed: undefined, weekUsed: undefined }, chain)
+}
+
+/**
  * EV153: an account that could take the turn but for being at work on another project (where no wheel holds it: an account
  * is in one wheel only). It can be called to leave that safe and come.
  */
@@ -162,7 +188,7 @@ export function rotation(order: AccountId[], from?: AccountId): AccountId[] {
 
 export type ChainAction =
   /** The turn goes to `to`: it is told in its window (or opened) to take over from `from`. `to === from`: it is back. */
-  | { kind: 'pasar'; from?: AccountId; to: AccountId; why: string; adopt?: boolean }
+  | { kind: 'pasar'; from?: AccountId; to: AccountId; why: string; adopt?: boolean; /** EV215: it takes the turn above 95 %, the only one with usage: the share it has left. */ lastBit?: number; /** EV216: the holder lost it for being idle, not for running out: `why` says so to the next one. */ idle?: boolean }
   /** Nobody in the wheel has usage: the turn waits for the first one back. */
   | { kind: 'esperar'; from?: AccountId; firstBack?: AccountId; backAt?: number; why: string }
   /** An account of the wheel is at work on the project out of its turn: it is told to save and wait. */
@@ -201,16 +227,40 @@ export function chainStep(chain: RelayChain, members: ChainMember[], now = Date.
     if (m) actions.push({ kind: 'llamar', account: m.id, holder: chain.holder, elsewhere: m.workingElsewhere!, elsewhereId: m.elsewhereId, why })
   }
 
-  if (!holder || holderOut(holder, chain)) {
+  let gone = !holder || holderOut(holder, chain)
+  // EV215: «casi» hands the turn over early only when another can take it; alone with what it has left, the holder goes on.
+  if (gone && holder && nearlyFull(holder, chain) && !inWheel.some((m) => m.id !== holder.id && free(m))) gone = false
+  // EV216 (the user, 25-11 15:40: «arregla Mission Control», the wheel not passing the game project's turn): Claude 2 held it at
+  // 99 % of its week, idle since 01:35, and was only called to go on, while Claude 1, with usage and opened by the user
+  // for the project, was told to wait. Whatever `passAt` says, the turn is lost by a holder idle a while and nearly full
+  // when another can take it, or idle long (calls unanswered) when another is already at work here.
+  let stale: string | undefined
+  if (!gone && holder) {
+    const idle = holderIdleMs(holder, chain, now)
+    const others = inWheel.filter((m) => m.id !== holder.id && free(m))
+    const full = usedTop(holder) >= CHAIN_FULL_PCT
+    if (idle > IDLE_HOLDER_MS && full && others.length) stale = t('{who} lleva {v0} parada al {v1} % de su uso', { who: who(holder.id), v0: span(idle), v1: Math.round(usedTop(holder)) })
+    else if (idle > STALE_HOLDER_MS && others.some((m) => m.workingHere)) stale = t('{who} lleva {v0} parada con el turno sin responder a los avisos', { who: who(holder.id), v0: span(idle) })
+    else if (idle > IDLE_HOLDER_MS && full) call(t('{who} lleva {v0} parada al {v1} % de su uso y nadie más de la rueda está libre aquí', { who: who(holder.id), v0: span(idle), v1: Math.round(usedTop(holder)) }))
+    if (stale) gone = true
+  }
+  if (gone || !holder) {
     // One that is already at work here and has usage goes first (it came back by itself): it keeps going, now as holder.
-    const busy = rotation(chain.order, chain.holder).map(get).find((m) => m && m.id !== chain.holder && m.workingHere && free(m))
-    const next = busy ?? rotation(chain.order, chain.holder).map(get).find((m) => m && free(m))
+    const ring = rotation(chain.order, chain.holder).map(get).filter((m): m is ChainMember => Boolean(m))
+    const busy = ring.find((m) => m.id !== chain.holder && m.workingHere && free(m))
+    // EV215: with nobody free, the one with only a little usage left takes it (one already at work here first).
+    const spare = ring.some(free) ? [] : ring.filter((m) => nearlyFull(m, chain))
+    const lastBit = spare.find((m) => m.workingHere) ?? spare[0]
+    const next = busy ?? ring.find(free) ?? lastBit
     if (next) {
-      const why = !chain.holder ? t('empieza la rueda')
+      let why = !chain.holder ? t('empieza la rueda')
+        : stale ? stale
         : next.id === chain.holder ? t('{v0} ha recuperado su uso y sigue ella', { v0: who(next.id) })
         : holder?.state === 'sin-uso' ? t('{who} se ha quedado sin uso', { who: who(chain.holder) })
         : t('{who} no puede seguir ({why})', { who: who(chain.holder), why: cannotTake(holder, chain) ?? t('casi sin uso') })
-      actions.push({ kind: 'pasar', from: chain.holder, to: next.id, why, adopt: next.workingHere || undefined })
+      const left = lastBit ? Math.max(0, 100 - Math.round(usedTop(lastBit))) : undefined
+      if (lastBit) why += t(' y {v0}, al {v1} %, es la única de la rueda con uso: gasta lo que le queda', { v0: who(lastBit.id), v1: Math.round(usedTop(lastBit)) })
+      actions.push({ kind: 'pasar', from: chain.holder, to: next.id, why, adopt: next.workingHere || undefined, ...(left != null ? { lastBit: left } : {}), ...(stale ? { idle: true } : {}) })
       current = next.id
     } else if (chain.phase !== 'espera') {
       const back = inWheel.filter((m) => !m.status && !chain.paused?.includes(m.id) && m.backAt && m.backAt > now)
@@ -280,7 +330,7 @@ export function memberViews(chain: RelayChain, members: ChainMember[], now = Dat
 export function nextInLine(chain: RelayChain, members: ChainMember[], now = Date.now()): { id: AccountId; at?: number } | undefined {
   const get = (id: AccountId) => members.find((m) => m.id === id)
   const order = rotation(chain.order, chain.holder).filter((id) => id !== chain.holder)
-  const ready = order.find((id) => !cannotTake(get(id), chain))
+  const ready = order.find((id) => !cannotTake(get(id), chain)) ?? order.find((id) => nearlyFull(get(id), chain))
   if (ready) return { id: ready }
   const back = order.map(get).filter((m): m is ChainMember => Boolean(m && !m.status && !chain.paused?.includes(m.id) && m.backAt && m.backAt > now))
     .sort((a, b) => a.backAt! - b.backAt! || chain.order.indexOf(a.id) - chain.order.indexOf(b.id))[0]
@@ -296,7 +346,7 @@ export function wheelsOf(chains: Record<string, RelayChain | undefined>, account
 
 export interface TurnFile {
   at: number
-  projects: { id: string; name: string; roots: string[]; holder?: AccountId; phase?: 'trabaja' | 'espera'; members: AccountId[]; /** The agenda's section: the holder's next tasks come from it. */ section?: string; /** EV89: also allowed to work, on small tasks. */ outgoing?: AccountId; /** EV152: also allowed to work, on what needs no shared resource. */ partner?: AccountId }[]
+  projects: { id: string; name: string; roots: string[]; holder?: AccountId; phase?: 'trabaja' | 'espera'; members: AccountId[]; /** The agenda's section: the holder's next tasks come from it. */ section?: string; /** EV89: also allowed to work, on small tasks. */ outgoing?: AccountId; /** EV152: also allowed to work, on what needs no shared resource. */ partner?: AccountId; /** EV216: accounts at work on another project that this wheel is calling to come (their stop hook lets them end). */ calling?: AccountId[] }[]
 }
 
 export type TurnAnswer = { inWheel: false } | { inWheel: true; mine: boolean; holder?: AccountId; project: string; projectId: string; members: AccountId[]; /** Finishing small things in the overlap, the turn already given to another. */ outgoing?: boolean; /** EV152: working at the same time as the holder. */ partner?: boolean }
@@ -314,6 +364,16 @@ export function turnFor(file: TurnFile | undefined, account: AccountId, cwd: str
   const p = hit.p
   const mine = !p.holder || p.holder === account || p.phase === 'espera' || p.outgoing === account || p.partner === account
   return { inWheel: true, mine, holder: p.holder, project: p.name, projectId: p.id, members: p.members, outgoing: p.outgoing === account && p.holder !== account, ...(p.partner === account && p.holder !== account ? { partner: true } : {}) }
+}
+
+/**
+ * EV216: the wheel of another project that needs this account now: it holds the turn there (the wheel not waiting) or
+ * that wheel is calling it to come. An autonomous chat elsewhere does what it was asked and is then let end its turn,
+ * instead of being kept on its own folder's queue while its wheel stalls (25-11: Claude 1's autonomous chat in Mission
+ * Control kept it «at work on another project» for the game project's wheel, so the turn could not pass to it).
+ */
+export function wheelNeeding(file: TurnFile | undefined, account: AccountId, hereProjectId?: string): TurnFile['projects'][number] | undefined {
+  return file?.projects.find((p) => p.id !== hereProjectId && p.members.includes(account) && ((p.holder === account && p.phase !== 'espera') || Boolean(p.calling?.includes(account))))
 }
 
 /** What a session told to wait reads (in its window, in the PreToolUse refusal and at SessionStart). */
@@ -335,12 +395,14 @@ export function callText(a: { account: AccountId; holder?: AccountId; project: s
 }
 
 /** What the account given the turn reads. */
-export function takeTurnText(a: { from?: AccountId; to: AccountId; project: string; after?: AccountId; fableLost?: boolean }): string {
+export function takeTurnText(a: { from?: AccountId; to: AccountId; project: string; after?: AccountId; fableLost?: boolean; lastBit?: number; /** EV216: why the turn passed when the one before did not run out (it was idle). */ why?: string }): string {
   const tail = t('Trabaja sin parar hasta que te quedes sin uso{then}. Pon al día el relevo al cerrar cada bloque (pmc guarda).', { then: a.after && a.after !== a.to ? t('; entonces seguirá {who}', { who: who(a.after) }) : '' })
+    + (a.lastBit != null ? ' ' + t('Eres la única de la rueda con uso y te queda poco (el {v0} %): coge algo corto, guarda a menudo (pmc guarda) y no empieces nada que no puedas dejar a salvo.', { v0: a.lastBit }) : '')
   if (!a.from) return t('Mission Control · rueda de relevos de {project}: te toca empezar. Ejecuta pmc parte y sigue con lo pendiente, primero lo que otras cuentas dejaron a medias (pmc relevo <cuenta>). {tail}', { project: a.project, tail: tail })
   if (a.from === a.to) return t('Mission Control · rueda de relevos de {project}: ya tienes uso otra vez y el turno vuelve a ser tuyo. Sigue tu trabajo donde lo dejaste, sin repetir lo hecho (pmc parte). {tail}', { project: a.project, tail: tail })
   return [
-    t('Mission Control · rueda de relevos de {project}: {who} se ha quedado sin uso y te toca a ti.', { project: a.project, who: who(a.from) }),
+    a.why ? t('Mission Control · rueda de relevos de {project}: {why}, así que el turno pasa a ti.', { project: a.project, why: a.why })
+      : t('Mission Control · rueda de relevos de {project}: {who} se ha quedado sin uso y te toca a ti.', { project: a.project, who: who(a.from) }),
     t('Ejecuta pmc relevo {from} y pmc parte, y sigue su trabajo exactamente donde lo dejó, sin repetir lo hecho, hasta cerrar sus tareas pendientes; luego las tuyas.', { from: a.from }),
     a.fableLost ? t('Su trabajo iba con Fable y tú no lo tienes: haz las tareas que tu modelo pueda y deja el resto apuntado en el relevo.') : '',
     tail

@@ -138,7 +138,9 @@ export const HOOK_EVENTS: { event: string; matcher?: string; async: boolean }[] 
   // for it (checked in 2.1: `newCustomInstructions`); in the background it was never read.
   { event: 'PreCompact', async: false },
   { event: 'SessionEnd', async: true },
-  { event: 'PostToolUse', matcher: 'Write|Edit|MultiEdit|NotebookEdit', async: false },
+  // 17-11: also after an order or a helper (Bash, PowerShell, Agent): a Claude running tests for a while got none of
+  // what was waiting for it (#183, #184: the answers in Decidir reached it only when the user wrote «respondido»).
+  { event: 'PostToolUse', matcher: 'Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell|Agent|Task', async: false },
   // Delivers the "someone took over your task" notice before an account that comes back edits anything.
   { event: 'PreToolUse', matcher: 'Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell', async: false }
 ]
@@ -167,7 +169,10 @@ export function hooksState(acc: AccountConfig): { installed: boolean; events: st
     // Also out of date: one of ours set to run in the background when it must not (or the other way round).
     const ours = (event: string) => ((s?.hooks?.[event] ?? []) as any[]).flatMap((g) => g.hooks ?? []).find(isOurHook)
     const wrongMode = HOOK_EVENTS.some((h) => { const o = ours(h.event); return o && Boolean(o.async) !== h.async })
-    return { installed: events.length > 0, events, file, outdated: events.length > 0 && (HOOK_EVENTS.some((h) => !events.includes(h.event)) || wrongMode) }
+    // 17-11: or with the tools it fires on changed (PostToolUse now after orders too): the group of ours has its matcher.
+    const group = (event: string) => ((s?.hooks?.[event] ?? []) as any[]).find((g) => (g.hooks ?? []).some(isOurHook))
+    const wrongTools = HOOK_EVENTS.some((h) => { const g = group(h.event); return g && (g.matcher ?? undefined) !== h.matcher })
+    return { installed: events.length > 0, events, file, outdated: events.length > 0 && (HOOK_EVENTS.some((h) => !events.includes(h.event)) || wrongMode || wrongTools) }
   } catch {
     return { installed: false, events: [], file, outdated: false }
   }

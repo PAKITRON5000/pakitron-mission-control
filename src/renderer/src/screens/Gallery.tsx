@@ -50,9 +50,10 @@ export function Tile({ a, onOpen, size, caption }: { a: Item; onOpen: () => void
   const where = a.folder?.split('/').pop()?.replace(/^_+/, '').replace(/[_-]+/g, ' ')
   return (
     <div className="gal-item min-w-0">
-      <button id={`asset-${a.id}`} className="tile p-0 border-0 aspect-[4/3] group w-full block" onClick={onOpen} title={`${a.name}\n${a.rel}`}
-        onMouseEnter={() => { if (a.kind === 'video') timer.current = window.setTimeout(() => setHover(true), 260) }}
-        onMouseLeave={() => { window.clearTimeout(timer.current); setHover(false) }}>
+      <button id={`asset-${a.id}`} className="tile p-0 border-0 aspect-[4/3] group w-full block" onClick={() => { window.clearTimeout(timer.current); setHover(false); onOpen() }} title={`${a.name}\n${a.rel}`}
+        // Only with a mouse: on a phone a tap counts as «hover» and the clip kept playing behind the viewer (EV217).
+        onPointerEnter={(e) => { if (a.kind === 'video' && e.pointerType === 'mouse') timer.current = window.setTimeout(() => setHover(true), 260) }}
+        onPointerLeave={() => { window.clearTimeout(timer.current); setHover(false) }}>
         {hover && a.kind === 'video' && <video src={fileUrl(a.id)} autoPlay muted loop playsInline className="absolute inset-0 w-full h-full object-cover z-[1]" />}
         {!failed ? (
           <img src={thumbUrl(a.id, size ?? 420) + (v ? `&v=${v}` : '')} loading="lazy" decoding="async" alt={a.name} onError={() => { setFailed(true); if (a.kind === 'model') requestModelThumb(a.id) }} />

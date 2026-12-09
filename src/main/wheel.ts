@@ -61,6 +61,8 @@ export function createWheel(d: WheelDeps) {
   const woken = new Map<string, number>()
   /** EV153: when each account at work elsewhere was last called to come. */
   const called = new Map<string, number>()
+  /** EV216: per project, the accounts its wheel is calling right now (turns.json › calling: their stop hook lets them end). */
+  const calling = new Map<string, string[]>()
   let running = false
 
   const chains = (): Record<string, RelayChain | undefined> => service.settings.relayChains ?? {}
@@ -101,7 +103,7 @@ export function createWheel(d: WheelDeps) {
     for (const [pid, c] of Object.entries(chains())) {
       const p = service.project(pid)
       if (!c?.on || !p) continue
-      file.projects.push({ id: pid, name: p.name, roots: [p.root, ...p.copies.map((x) => x.path)], holder: c.holder, phase: c.phase, members: c.order, section: c.until?.section, outgoing: c.outgoing, partner: c.pair ? c.partner : undefined })
+      file.projects.push({ id: pid, name: p.name, roots: [p.root, ...p.copies.map((x) => x.path)], holder: c.holder, phase: c.phase, members: c.order, section: c.until?.section, outgoing: c.outgoing, partner: c.pair ? c.partner : undefined, ...(calling.get(pid)?.length ? { calling: calling.get(pid) as AccountId[] } : {}) })
     }
     try {
       const target = join(paths.root(), 'turns.json')
@@ -142,6 +144,9 @@ export function createWheel(d: WheelDeps) {
 
   /** Tells `to` it has the turn: in its window on the project if it has one, else in a new window on the project's work copy. */
   async function deliver(p: ProjectConfig, to: AccountId, text: string, fable: boolean, task?: string): Promise<string> {
+    // EV215: a conversation where the user wrote and only the limit answered (tidy keeps it open for this) gets the turn
+    // with a reminder that the user's message comes first.
+    const first = (s?: { unanswered?: boolean }) => s?.unanswered ? t('Antes de nada: en esta conversación el usuario te escribió y el límite de uso te cortó sin contestarle. Haz primero lo que te pidió (está justo encima) y después sigue con esto. ') : ''
     // EV141 (Decidir #148 «A»): with «Sin ventanas» on, the turn goes to a background session: the one this account has on
     // the project if it is not working (stopped and resumed with the text, same conversation), else a new one. A window
     // of that account already open on the project (the user's, or from before the switch) is used instead: never two.
@@ -153,7 +158,7 @@ export function createWheel(d: WheelDeps) {
       if (!bg && last && Date.now() - last < OPEN_COOLDOWN_MS) return t('ya se abrió hace un momento: se espera a que arranque')
       const copy = d.workCopy(p)
       // Named «<project> · <its next task>» so Chats and `claude agents` tell them apart.
-      const args = bg ? bgResumeArgs(bg.sessionId, text) : bgStartArgs({ name: `${p.name} · ${task ?? 'rueda'}`, prompt: text, model: fable ? 'fable' : undefined, extra: ['--permission-mode', 'auto'] })
+      const args = bg ? bgResumeArgs(bg.sessionId, first(bg) + text) : bgStartArgs({ name: `${p.name} · ${task ?? 'rueda'}`, prompt: text, model: fable ? 'fable' : undefined, extra: ['--permission-mode', 'auto'] })
       try {
         await d.openBackground(to, bg?.cwd || copy?.path || p.root, args)
         d.lastOpened[to] = Date.now()
@@ -166,8 +171,8 @@ export function createWheel(d: WheelDeps) {
     const w = windowOn(to, p.id)
     if (w?.pid) {
       const stale = d.staleWindows().some((x) => x.sessionId === w.sessionId) && !isSessionWorking(w)
-      if (stale) { await d.reopenWindow(to, w.sessionId, text); return t('en su misma conversación (ventana reabierta con la coordinación nueva)') }
-      await d.typeText(w.pid, text)
+      if (stale) { await d.reopenWindow(to, w.sessionId, first(w) + text); return t('en su misma conversación (ventana reabierta con la coordinación nueva)') }
+      await d.typeText(w.pid, first(w) + text)
       return t('en su ventana abierta')
     }
     const last = d.lastOpened[to]
@@ -178,7 +183,14 @@ export function createWheel(d: WheelDeps) {
     // Its windows could not be read last time (the PC full, 13-11): not opening one blind.
     if (card?.sessionsError) return t('no se pudieron leer sus ventanas ({v0}): no se abre otra a ciegas; la próxima vuelta lo intenta', { v0: card.sessionsError })
     const other = card?.sessions.find((s) => s.pid && s.kind !== 'background')
-    if (other?.pid) { await d.typeText(other.pid, text); return t('en la ventana que ya tenía abierta ({v0}): no se abre una segunda', { v0: other.projectId ? service.project(other.projectId)?.name ?? other.projectId : other.cwd }) }
+    if (other?.pid) {
+      // EV214 (the user, 24-11): a window open on ANOTHER project is told to move, not to work on this one from the wrong
+      // folder (without this project's CLAUDE.md, memory, agents or hooks): `pmc abre` opens it here inside the app.
+      const away = other.projectId !== p.id
+      const moved = away ? `${t('(Esta ventana está en otro proyecto. Cuando cierres lo que tengas aquí, ejecuta `pmc abre "{name}" "sigue"`: abre un chat dentro de la app en la carpeta de {name}, con su configuración, y sigue allí; no trabajes {name} desde esta carpeta.)', { name: p.name })} ` : ''
+      await d.typeText(other.pid, first(other) + moved + text)
+      return t('en la ventana que ya tenía abierta ({v0}): no se abre una segunda', { v0: other.projectId ? service.project(other.projectId)?.name ?? other.projectId : other.cwd })
+    }
     const copy = d.workCopy(p)
     d.openTerminal(to, copy?.path ?? p.root, ['--permission-mode', 'auto', ...(fable ? ['--model', 'fable'] : []), text], `${to} · rueda de relevos · ${p.name}`)
     d.lastOpened[to] = Date.now()
@@ -195,7 +207,9 @@ export function createWheel(d: WheelDeps) {
     // todo lo del otro claude cerrado»): while the backup of the dead time is still at work, the turn waits for it.
     const busy = d.reserveBusy?.()
     if (!busy) waitingReserve.delete(projectId)
-    for (const act of chainStep(c, ms, now)) {
+    const acts = chainStep(c, ms, now)
+    calling.set(projectId, acts.flatMap((a) => a.kind === 'llamar' ? [a.account] : []))
+    for (const act of acts) {
       if (act.kind === 'pasar' && busy && busy.account !== act.to) {
         const since = waitingReserve.get(projectId)
         if (!since) {
@@ -221,7 +235,7 @@ export function createWheel(d: WheelDeps) {
         const nextChain: RelayChain = { ...c, holder: act.to, since: now, phase: 'trabaja', last: { from: act.from, to: act.to, at: now, why: act.why } }
         save(projectId, nextChain)
         const after = nextInLine(nextChain, ms, now)?.id
-        const text = takeTurnText({ from: act.from, to: act.to, project: p.name, after, fableLost: wantsFable && !fable })
+        const text = takeTurnText({ from: act.from, to: act.to, project: p.name, after, fableLost: wantsFable && !fable, lastBit: act.lastBit, why: act.idle ? act.why : undefined })
         let how = 'ya estaba trabajando aquí: sigue con el turno'
         if (!act.adopt || act.from !== act.to) {
           try { how = await deliver(p, act.to, text, fable, task) } catch (err) { how = t('no se le pudo avisar ({v0})', { v0: (err as Error).message }) }
@@ -324,7 +338,7 @@ export function createWheel(d: WheelDeps) {
   const stopped = new Set<string>()
   async function tidy(now: number): Promise<void> {
     if (service.settings.closeIdleWindows === false) return
-    const accounts = service.agents.map((a) => ({ id: a.id, state: a.state, backAt: a.usage.activeLimit?.resetsAt, sessions: a.sessions.map((s) => ({ pid: s.pid, kind: s.kind, projectId: s.projectId, working: isSessionWorking(s), lastActivityAt: s.lastActivityAt, shortId: s.shortId })) }))
+    const accounts = service.agents.map((a) => ({ id: a.id, state: a.state, backAt: a.usage.activeLimit?.resetsAt, sessions: a.sessions.map((s) => ({ pid: s.pid, kind: s.kind, projectId: s.projectId, working: isSessionWorking(s), lastActivityAt: s.lastActivityAt, shortId: s.shortId, unanswered: s.unanswered })) }))
     // EV141: the background sessions of the wheel's accounts, by the same rule as their windows (`claude stop`); only with
     // «Sin ventanas» on (with it off, a background session is one the user started by hand).
     if (d.stopBackground && service.settings.bgSessions) {

@@ -377,24 +377,44 @@ export function protocolText(pmc: string): string {
     tr('Al empezar o cambiar de faena: {pmc} ahora "frase corta". Al cerrar cada bloque: {pmc} guarda "qué has hecho y qué queda" --probado "qué y cómo" --siguiente "el paso concreto" --no-rehacer "lo que ya está", y sigue: con uso y trabajo no termines el turno ni resumas para el usuario (lo ve en Mission Control); que el límite te corte a mitad es lo que quiere.', { pmc }),
     tr('Para que el usuario decida, no te pares: {pmc} decide "título" --pregunta "…" --opcion "A: …" --opcion "B: …" --foto "ruta::qué se ve" --defecto "A" [--espera 12] [--tarea ID] y sigue con otra cosa (la respuesta llega sola, o con {pmc} respuestas).', { pmc }),
     tr('Tareas nuevas: «(tras: ID)» si esperan a otras y el modelo que basta: [sonnet], [opus] o [fable].'),
+    // EV219 (the user, 9-12: «si pido algo a un claude desde un proyecto que no es el suyo, que se abra como si se abriera
+    // desde el suyo»): every session, not only the user's own CLAUDE.md, moves such a request to its project by itself.
+    tr('Lo de otro proyecto, con pmc abre "<proyecto>" "<encargo>", no desde aquí.'),
     tr('Antes de dar algo por hecho: {pmc} verifica <ID> (si falla, arréglalo; lo que no tenga prueba, dilo). Lo que se ve o se oye: {pmc} entrega <ID> --que "…" --mirar "…" --foto "ruta::qué se ve".', { pmc }),
     tr('Antes de algo pesado (Unity, Blender, la gráfica): {pmc} recursos y {pmc} recurso <unity|gpu|build> "para qué" (--soltar al acabar); si el usuario juega o edita vídeo, no lo lances. Más de 5 min: {pmc} trabajo "título" --log … --salida …', { pmc }),
     // EV32 (13-11): 0 calls in 7 days in two projects after asking for them; Claude Code itself tells each session to
     // launch subagents only when the user asks (they start cold and cost more). Asking here was only noise.
-    tr('No sobrescribas una imagen con nota del usuario: guarda la nueva con otro nombre.')
+    tr('No sobrescribas una imagen con nota del usuario: guarda la nueva con otro nombre.'),
+    // 17-11 (the user: «que los claude de la gente gestionen bien los créditos… mejor rendimiento… reforzando sus puntos
+    // débiles, todo solo por usar esta app»): what spends least in every session, in one line (the long version is in the
+    // mission-control skill). Nothing about subagents: Claude Code itself advises against them unless asked (EV32).
+    tr('Gasta menos y hazlo mejor: antes de hacer, mira si ya está hecho (rehacer es lo más caro); busca antes de leer (Grep o Glob, y lee solo el trozo que te hace falta; no releas lo que ya tienes); las llamadas que no dependen entre sí, juntas en el mismo paso; filtra la salida larga de las órdenes; cambia con Edit sin reescribir el archivo entero; al usuario, respuestas cortas.')
   ].join(' ')
 }
 
 // ---- instructions waiting for an account (delivered by the SessionStart hook) ------------------------------------------
 
-export function pendingInstructions(db: DB, projectId: string, account: AccountId): { id: number; kind: string; body: string; target?: string; commentId?: number }[] {
+/** 17-11: how long an answer waits for the very window that asked before any session of that account may take it. */
+export const SESSION_WAIT_MS = 20 * 60_000
+
+/**
+ * What is waiting for an account here. With `sessionId` (a hook of one session), an instruction meant for another
+ * session of the same account (the window that asked in Decidir) is left for that one, unless that session has ended
+ * or it has waited SESSION_WAIT_MS; without it (`pmc respuestas`, the counts), everything.
+ */
+export function pendingInstructions(db: DB, projectId: string, account: AccountId, sessionId?: string, now = Date.now()): { id: number; kind: string; body: string; target?: string; commentId?: number }[] {
+  const mine = sessionId
+    ? `AND (session IS NULL OR session = ? OR created_at < ? OR EXISTS (SELECT 1 FROM events e WHERE e.source = 'hook SessionEnd' AND e.ref = instructions.session))`
+    : ''
+  const args: (string | number)[] = [projectId, account]
+  if (sessionId) args.push(sessionId, now - SESSION_WAIT_MS)
   return (db
     .prepare(
       `SELECT id, kind, body, target, comment_id FROM instructions WHERE project_id = ? AND kind != 'nota' AND kind != 'idea'
        AND status IN ('guardada', 'pendiente-entrega', 'entregada') AND NOT (status = 'entregada' AND COALESCE(channel, '') LIKE 'ventana %')
-       AND (target = ? OR target IS NULL) ORDER BY created_at LIMIT 20`
+       AND (target = ? OR target IS NULL) ${mine} ORDER BY created_at LIMIT 20`
     )
-    .all(projectId, account) as any[]).map((r) => ({ id: r.id, kind: r.kind, body: r.body, target: r.target ?? undefined, commentId: r.comment_id ?? undefined }))
+    .all(...args) as any[]).map((r) => ({ id: r.id, kind: r.kind, body: r.body, target: r.target ?? undefined, commentId: r.comment_id ?? undefined }))
 }
 
 /**
@@ -661,14 +681,14 @@ export function expireStaleRelays(db: DB, now = Date.now()): number {
   return Number(db.prepare("UPDATE instructions SET status = 'anulada', updated_at = ? WHERE (body LIKE 'Relevo en %' OR body LIKE 'Handoff in %') AND status IN ('guardada', 'pendiente-entrega', 'entregada') AND created_at < ?").run(now, now - STALE_RELAY_MS).changes)
 }
 
-export function deliverPending(db: DB, project: ProjectConfig, account: AccountId, now = Date.now()): string {
+export function deliverPending(db: DB, project: ProjectConfig, account: AccountId, now = Date.now(), sessionId?: string): string {
   expireStaleRelays(db, now)
   // EV154: what was typed into its window it already has, as the user's message: read, and not said twice.
   try { confirmTyped(db, project.id, account, now) } catch { /* never block */ }
   // EV178: notes for everyone reach every Claude at work, wherever it is, each once.
   let all: ForAllNote[] = []
   try { all = notesForAll(db, account, now, project.id) } catch { /* never block */ }
-  const ins = pendingInstructions(db, project.id, account).filter((i) => !all.some((n) => n.id === i.id))
+  const ins = pendingInstructions(db, project.id, account, sessionId, now).filter((i) => !all.some((n) => n.id === i.id))
   if (all.length) markForAll(db, all, account, 'hook PostToolUse', now)
   if (!ins.length) return forAllText(project.id, all).join('\n')
   const mark = db.prepare("UPDATE instructions SET status = 'recibida', channel = COALESCE(channel, 'durante la sesión'), delivered_at = COALESCE(delivered_at, ?), updated_at = ? WHERE id = ?")
@@ -682,13 +702,13 @@ export function deliverPending(db: DB, project: ProjectConfig, account: AccountI
 }
 
 /** Text added to a session's context at start, and the instructions marked as received (they reached the agent). */
-export function sessionContext(db: DB, project: ProjectConfig, account: AccountId, now = Date.now()): string {
+export function sessionContext(db: DB, project: ProjectConfig, account: AccountId, now = Date.now(), sessionId?: string): string {
   // What it read in an earlier session and has not done yet: a note is delivered once, so this keeps it from being forgotten.
   const stillOpen = openChangesFor(db, project.id, account).filter((c) => c.readAt)
   // EV178: notes for everyone, from any project, that this account has not had yet.
   let forAll: ForAllNote[] = []
   try { forAll = notesForAll(db, account, now, project.id) } catch { /* an old database: none */ }
-  const ins = pendingInstructions(db, project.id, account).filter((i) => !forAll.some((n) => n.id === i.id))
+  const ins = pendingInstructions(db, project.id, account, sessionId, now).filter((i) => !forAll.some((n) => n.id === i.id))
   const mine = listClaims(db, project.id, now).filter((c) => c.account === account && !c.abandoned)
   const others = listClaims(db, project.id, now).filter((c) => c.account !== account && !c.abandoned)
   const out: string[] = []

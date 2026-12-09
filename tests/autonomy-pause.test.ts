@@ -20,7 +20,9 @@ describe('la orden de parar, dicha de cualquier forma (MC-STOP)', () => {
       'Podrías detenerte?',
       'ya basta por hoy',
       'can you stop for a moment?',
-      'Stop.'
+      'Stop.',
+      'si has terminado para',
+      'cuando acabes, para.'
     ]) expect(isStopPrompt(s), s).toBe(true)
   })
 

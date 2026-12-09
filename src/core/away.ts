@@ -62,17 +62,45 @@ export function pendingToolUse(transcript: string): { name: string; input: any }
 /**
  * What the bottom of a Claude Code window shows, read from its console (EV88). Claude Code reports every dialog without a
  * name of its own as «permission prompt», and not every menu has «1. Yes» first: the folder trust check has «No, exit»
- * first and no numbers (13-11, the user: «el 1 es no, exit»; pressing Intro there closed the window). So the app answers
- * only when it sees a «Do you want…» menu whose option 1 is a yes; anything else it leaves for the user.
+ * first and no numbers (13-11, the user: «el 1 es no, exit»; pressing Intro there closed the window).
+ * 17-11 (the user: «el de "no, salir"… lo leía, bajaba y aceptaba… debería hacerlo para aceptar siempre sin que haga
+ * falta yo»): the app now finds the yes wherever it is. A numbered menu: the number of its first yes («2. Yes» too). A menu
+ * without numbers: the options are the lines at the cursor's indentation around it, and the app moves from the cursor to
+ * the yes with the arrows and confirms. `keys` is what to press, in order; a menu with no yes is left for the user.
  */
-export function yesOnScreen(screen: string): { key: '1'; question?: string } | { key?: undefined; why: string } {
+const YES_OPTION = /^(?:Yes|Sí|Si|Allow|Trust|Accept|Aceptar|Permitir|Confiar)\b/i
+export function yesOnScreen(screen: string): { key: string; keys: string[]; question?: string } | { key?: undefined; why: string } {
   const lines = screen.split(/\r?\n/).map((l) => l.trimEnd()).filter((l) => l.trim() !== '')
   const tail = lines.slice(-16)
   const footer = tail.findIndex((l) => /Esc to cancel|Enter to confirm|Enter to select/i.test(l))
   if (footer < 0) return { why: t('no se ve ningún menú abierto') }
   const menu = tail.slice(0, footer)
-  const yes = menu.findIndex((l) => /^\s*(?:[❯>›]\s*)?1\.\s+(?:Yes|Sí|Si)\b/i.test(l))
-  const question = [...menu.slice(0, yes < 0 ? menu.length : yes)].reverse().find((l) => /\?\s*$/.test(l))?.trim()
-  if (yes < 0) return { why: t('el menú no tiene «1. Yes»{v0}', { v0: question ? ` («${question.slice(0, 120)}»)` : '' }) }
-  return { key: '1', question }
+  let keys: string[] | undefined
+  let at = -1
+  const numbered = menu.map((l, i) => ({ i, m: l.match(/^\s*(?:[❯>›]\s*)?(\d+)\.\s+(\S.*)$/) })).filter((x) => x.m)
+  if (numbered.length) {
+    const y = numbered.find((x) => YES_OPTION.test(x.m![2]))
+    if (y) { keys = [y.m![1]]; at = y.i }
+  } else {
+    // The cursor (the lowest «❯ text» line: the prompt above a menu can carry one too) and the options at its indentation.
+    let cur = -1
+    for (let i = menu.length - 1; i >= 0 && cur < 0; i--) if (/^\s*[❯›]\s+\S/.test(menu[i])) cur = i
+    if (cur >= 0) {
+      const textCol = (l: string) => l.replace(/^(\s*)[❯›](\s+)/, (_m, a: string, b: string) => a + ' ' + b).search(/\S/)
+      const col = textCol(menu[cur])
+      let first = cur, last = cur
+      while (first > 0 && textCol(menu[first - 1]) === col) first--
+      while (last < menu.length - 1 && textCol(menu[last + 1]) === col) last++
+      for (let i = first; i <= last; i++) {
+        if (!YES_OPTION.test(menu[i].replace(/^\s*[❯›]?\s*/, ''))) continue
+        const d = i - cur
+        keys = [...Array<string>(Math.abs(d)).fill(d > 0 ? 'down' : 'up'), 'enter']
+        at = i
+        break
+      }
+    }
+  }
+  const question = [...menu.slice(0, at < 0 ? menu.length : at)].reverse().find((l) => /\?\s*(\(|$)/.test(l))?.trim()
+  if (!keys) return { why: t('el menú no tiene ninguna opción de sí{v0}', { v0: question ? ` («${question.slice(0, 120)}»)` : '' }) }
+  return { key: keys.join(' '), keys, question }
 }

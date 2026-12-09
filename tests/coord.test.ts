@@ -225,8 +225,11 @@ describe('coordination', async () => {
     expect(s.hooks.StopFailure).toHaveLength(2)
     expect(s.hooks.StopFailure[0].hooks[0].command).toBe('powershell wake_after_limit.ps1')
     expect(s.hooks.SessionStart[0].hooks[0].command).toBe('"C:/node/node.exe" "C:/data/pmc.mjs" hook claude2')
-    expect(s.hooks.PostToolUse[0].matcher).toBe('Write|Edit|MultiEdit|NotebookEdit')
-    expect(hooksState(acc).installed).toBe(true)
+    expect(s.hooks.PostToolUse[0].matcher).toBe('Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell|Agent|Task')
+    expect(hooksState(acc)).toMatchObject({ installed: true, outdated: false })
+    // 17-11: an account with the old PostToolUse (only after editing files) is out of date, so the app puts it again.
+    writeFileSync(join(folder, 'settings.json'), JSON.stringify({ ...s, hooks: { ...s.hooks, PostToolUse: [{ ...s.hooks.PostToolUse[0], matcher: 'Write|Edit|MultiEdit|NotebookEdit' }] } }))
+    expect(hooksState(acc).outdated).toBe(true)
     installHooks(acc, 'C:\\node\\node.exe', 'C:\\data\\pmc.mjs')
     expect(JSON.parse(readFileSync(join(folder, 'settings.json'), 'utf8')).hooks.SessionStart).toHaveLength(1)
     uninstallHooks(acc)

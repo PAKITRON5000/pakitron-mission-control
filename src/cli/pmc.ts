@@ -15,7 +15,7 @@ import { guardUnverified } from '../core/verify'
 import { acceptReading, sessionFreshAt } from '../core/usagefresh'
 import type { AccountId } from '../core/types'
 import { installStatusLine, uninstallStatusLine, statusLineState } from '../core/integrations'
-import { turnFor, waitTurnText, wheelProjectOf, type TurnAnswer, type TurnFile } from '../core/chain'
+import { turnFor, waitTurnText, wheelNeeding, wheelProjectOf, type TurnAnswer, type TurnFile } from '../core/chain'
 import { t, tn, locale, pickLang, setLang } from '../core/i18n'
 
 /** EV164: the app's language for a command that never opens the database (the hooks before a tool, the help, the turn…). */
@@ -45,7 +45,7 @@ function readTurn(account: string, cwd?: string): TurnAnswer {
   } catch { return { inWheel: false } }
 }
 
-const VERSION = '0.34.22'
+const VERSION = '0.35.0'
 
 function readStdin(): string {
   try { return readFileSync(0, 'utf8') } catch { return '' }
@@ -233,7 +233,7 @@ async function hook(accountArg?: string): Promise<void> {
         const { db, coord, projectOf } = await openShared()
         try {
           const project = projectOf(data.cwd)
-          let text = project ? coord.deliverPending(db, project, account as AccountId) : ''
+          let text = project ? coord.deliverPending(db, project, account as AccountId, Date.now(), data.session_id) : ''
           // Near the end of its usage: close the block and write the hand-off now (said once per window and threshold).
           try {
             const { takePaceWarning } = await import('../core/pace')
@@ -492,6 +492,52 @@ async function moveSkillsCmd(cmd: string, args: string[]): Promise<void> {
   }
 }
 
+/**
+ * EV214 (the user, 24-11 ~01:00: «que si yo hablo en cualquier pestaña, puedan coger lo que toque de su proyecto, para no
+ * tener que ir a cada pestaña… si abrís otro chat, que se abra aquí dentro de la app, como tú»). `pmc abre <proyecto>
+ * ["encargo"]`: a chat of this same account inside the app (Chats), in that project's work folder, so it starts with the
+ * project's CLAUDE.md, memory, agents, skills and hooks, and the request as its first message. The app does it
+ * (main/index.ts › chatOpen) through its local address; with the app closed it says so and opens nothing.
+ */
+async function openProjectCmd(args: string[]): Promise<void> {
+  const say = (s: string) => process.stdout.write(s + '\n')
+  await loadLang()
+  const ci = args.indexOf('--cuenta')
+  const account = (ci >= 0 ? args.splice(ci, 2)[1] : accountFromConfigDir(process.env.CLAUDE_CONFIG_DIR)) as AccountId | undefined
+  // 24-11 (core/chatmode.ts): with a request it is a one-off chat (it ends when done) unless --autonomo is said.
+  const ai = args.findIndex((a) => /^--aut[oó]nomo$/i.test(a))
+  const autonomoFlag = ai >= 0
+  if (autonomoFlag) args.splice(ai, 1)
+  const [which, ...rest] = args
+  if (!which) { say(t('Uso: {usage}', { usage: t('pmc abre <proyecto> ["encargo"] [--autonomo] [--cuenta claudeN]') })); process.exitCode = 2; return }
+  if (!account || !/^claude\d{1,2}$/.test(account)) { say(t('No sé qué cuenta eres: pásala con --cuenta claudeN.')); process.exitCode = 2; return }
+  const { db } = await openShared()
+  const { loadProjects, projectForPath } = await import('../core/projects')
+  const all = loadProjects(db)
+  const low = which.toLowerCase().trim()
+  const project = all.find((p) => p.id.toLowerCase() === low || p.name.toLowerCase() === low)
+    ?? all.find((p) => p.name.toLowerCase().includes(low) || p.id.toLowerCase().includes(low))
+    ?? projectForPath(all, which).project
+  if (!project) { say(t('No hay ningún proyecto «{name}» en Mission Control. Están: {list}', { name: which, list: all.map((p) => p.name).join(', ') })); process.exitCode = 2; return }
+  const text = rest.join(' ').trim() || 'sigue'
+  const { openMode } = await import('../core/chatmode')
+  const mode = openMode(text, autonomoFlag)
+  try {
+    const res = await fetch(`http://127.0.0.1:${REMOTE_PORT_CLI}/api/chatOpen`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify([account, project.id, text, mode]) })
+    const out = await res.json() as { ok?: { cwd: string }; error?: string }
+    if (out.error) { say(t('Mission Control no lo ha abierto: {msg}', { msg: out.error })); process.exitCode = 1; return }
+    say(t('Abierto dentro de Mission Control (Chats): {account} en {name} ({cwd}), con «{text}». Sigue allí; aquí ya puedes terminar.', { account, name: project.name, cwd: out.ok?.cwd ?? project.root, text: text.length > 80 ? text.slice(0, 80) + '…' : text }))
+    say(mode === 'autonomo'
+      ? t('Es un chat autónomo: seguirá con la cola de {name} hasta que se le acabe el uso.', { name: project.name })
+      : t('Es un chat suelto: cuando acabe el encargo, parará (para que siga con la cola, ábrelo con --autonomo).'))
+  } catch {
+    say(t('Mission Control no está abierto: ábrelo y repite la orden (sin la app no se abre nada, para no sacar una ventana aparte).'))
+    process.exitCode = 1
+  }
+}
+/** The app's local address (main/remote.ts REMOTE_PORT): only this PC reaches it. */
+const REMOTE_PORT_CLI = 8377
+
 /** The skills CLI of skills.sh through npx; what it printed (empty with no npx or no network: the caller says so). */
 async function skillsNpx(args: string, cwd: string, timeout: number): Promise<string> {
   const { exec } = await import('node:child_process')
@@ -722,6 +768,11 @@ async function coordinate(event: string, account: AccountId, cwd?: string, data?
           on = Boolean(ui.autonomous)
           offIn = Array.isArray(ui.autonomyOff) ? ui.autonomyOff : []
         } catch { /* off */ }
+        // 24-11: the chat's own mode, chosen when it was opened (core/chatmode.ts), goes before the general switch: a
+        // one-off chat («Abrir chat») ends when it is done; an autonomous one works its own folder's queue.
+        const { chatModeOf, autonomyWithMode } = await import('../core/chatmode')
+        const mode = chatModeOf()
+        on = autonomyWithMode(on, mode)
         // Out of its turn in a relay wheel: it is meant to stop and wait, never told to go on. And an account that belongs
         // to a wheel on another project is not kept going here (the wheel moved on, 13-11: its place is over there).
         // But whoever HOLDS a wheel's turn is kept going on that wheel's project, wherever its window was opened (13-11: the
@@ -734,7 +785,13 @@ async function coordinate(event: string, account: AccountId, cwd?: string, data?
             const f = JSON.parse(readFileSync(join(paths.root(), 'turns.json'), 'utf8')) as TurnFile
             if (Date.now() - f.at < 15 * 60_000) {
               const held = f.projects.find((p) => (p.holder === account || p.outgoing === account) && p.phase !== 'espera')
-              if (held) { on = true; wheelProject = held.id } else if (wheelProjectOf(f, account as AccountId)) on = false
+              // 20-11 (the user): with autonomous mode off nobody is pushed to go on, not even a wheel's holder (claude1,
+              // holder of the game project's wheel, was told again and again to go on with it from a window opened for another project)
+              // 24-11: an autonomous chat stays on its own folder's project (it was opened there for that).
+              if (held) { if (on && mode !== 'autonomo') wheelProject = held.id } else if (mode !== 'autonomo' && wheelProjectOf(f, account as AccountId)) on = false
+              // EV216: an autonomous chat is let end its turn when its account's wheel (another project) holds the turn for
+              // it or calls it: kept going here, the wheel counts it «at work on another project» and stalls.
+              if (mode === 'autonomo' && wheelNeeding(f, account as AccountId)) on = false
             }
           } catch { /* no wheels */ }
         }
@@ -743,7 +800,7 @@ async function coordinate(event: string, account: AccountId, cwd?: string, data?
         // EV182 (MC-276): an account set aside, or kept as another project's backup, stops when it has done what the user
         // asked it (13-11 on: Claude 5, opened by hand in Mission Control, was kept going with the queue). Not when it holds
         // a wheel's turn: the user put it in that wheel.
-        if (on && !wheelProject && !(turn.inWheel && turn.mine)) {
+        if (on && !wheelProject && !(turn.inWheel && turn.mine) && mode !== 'autonomo') {
           try { const { parkedAccount } = await import('../core/notes'); if (parkedAccount(db, account, cwd ? projectOf(cwd)?.id : undefined)) on = false } catch { /* as before */ }
         }
         // EV146: never kept going on an account that pays per use (no limit would cut it: it would spend until its credit ends).
@@ -751,7 +808,7 @@ async function coordinate(event: string, account: AccountId, cwd?: string, data?
         const { loadProjects } = await import('../core/projects')
         const project = !on ? undefined : wheelProject ? loadProjects(db).find((p) => p.id === wheelProject) : cwd ? projectOf(cwd) : undefined
         // EV28: a project the user took out of autonomous mode lets its sessions end their turn.
-        if (project && data?.session_id && !offIn.includes(project.id)) {
+        if (project && data?.session_id && (mode === 'autonomo' || !offIn.includes(project.id))) {
           const { keepGoing, readBlocks, noteBlock, lastUserPrompt } = await import('../core/autonomy')
           const blocks = readBlocks(data.session_id)
           // The holder of a wheel with an agenda goes on with the agenda's section first (13-11: it was offered old tasks).
@@ -764,7 +821,8 @@ async function coordinate(event: string, account: AccountId, cwd?: string, data?
           // EV121: with nothing left here, where it could go on (not for an account kept for one project, nor into a
           // project kept for another account, or out of autonomous mode; `readOnly` is only about the app writing there).
           let elsewhere: { project: string; root: string; next: string[] }[] = []
-          if (!next.length) {
+          // 24-11: an autonomous chat is never sent to another project's queue (the user: only its own folder's).
+          if (!next.length && mode !== 'autonomo') {
             try {
               const ui = JSON.parse((db.prepare("SELECT value FROM settings WHERE key = 'ui'").get() as any)?.value ?? '{}')
               const reserves = (Array.isArray(ui.reserves) ? ui.reserves : []) as { account: string; projectId: string; on: boolean }[]
@@ -814,7 +872,7 @@ async function coordinate(event: string, account: AccountId, cwd?: string, data?
     }
     const project = cwd ? projectOf(cwd) : undefined
     if (!project) return
-    let text = coord.sessionContext(db, project, account)
+    let text = coord.sessionContext(db, project, account, Date.now(), data?.session_id)
     const wt = readTurn(account, cwd)
     if (wt.inWheel && wt.holder) {
       const line = wt.mine
@@ -1049,7 +1107,7 @@ async function claims(cmd: string, args: string[]): Promise<void> {
         projectId: project.id, title, question: flags.pregunta?.join(' '), context: flags.contexto?.join(' '),
         options: flags.opcion ?? [],
         images: [...(flags.foto ?? []), ...(flags.video ?? []), ...(flags.audio ?? []), ...(flags.archivo ?? [])].map((f) => { const m = parseMediaArg(f); return { ...m, path: resolve(process.cwd(), m.path) } }),
-        askedBy: account, taskExtId: flags.tarea?.[0], priority: prio, dedupe: flags.clave?.[0],
+        askedBy: account, askedSession: process.env.CLAUDE_CODE_SESSION_ID || undefined, taskExtId: flags.tarea?.[0], priority: prio, dedupe: flags.clave?.[0],
         defaultChoice: flags.defecto?.[0], waitHours: flags.espera?.[0] ? Number(String(flags.espera[0]).replace(',', '.')) : undefined
       })
       if (d.defaultChoice && d.waitUntil) say(t('Si el usuario no contesta antes de las {time}, se tomará «{choice}» y te llegará como respuesta.', { time: new Date(d.waitUntil).toLocaleString(locale(), { weekday: 'short', hour: '2-digit', minute: '2-digit' }), choice: d.options.find((o) => o.id === d.defaultChoice)?.label }))
@@ -1350,9 +1408,10 @@ const usage = (): Record<string, string> => ({
   desechable: t('pmc desechable <ruta> "por qué"'), conservar: t('pmc conservar <ruta> "por qué"'),
   'llevar-skills': t('pmc llevar-skills <proyecto> <skill> [<skill>…] (solo si el usuario lo pidió)'), 'devolver-skills': t('pmc devolver-skills <skill> [<skill>…]'),
   'pedido-hecho': t('pmc pedido-hecho "un trozo del texto de la petición (8 letras o más)"'),
+  abre: t('pmc abre <proyecto> ["encargo"] [--autonomo] [--cuenta claudeN]'),
   pausa: t('pmc pausa ["lo que pidió el usuario"] (solo si el usuario te pidió parar) · pmc sigue')
 })
-const generalUsage = () => t('pmc {version}: parte | tarea <ID> [--todo] | recurso <nombre> ["para qué"|--soltar] | recursos | plan | perfil | preparar | confianza [carpeta] | gasto [días] | verifica [ID] [--solo nombre] | claim <ID> | release <ID> | claims | next | relevo <cuenta> | decide "título" --pregunta … --opcion … --foto … | entrega <ID> --que … --mirar … --foto … | trabajo "título" --log … --salida … | guarda "qué queda" | respuestas | corregido <n.º> "qué" | ahora "en qué estás" | skills-busca "tema" | skills-instala <autor/repo@skill> | statusline | hook | version', { version: VERSION }) + '\n'
+const generalUsage = () => t('pmc {version}: parte | tarea <ID> [--todo] | recurso <nombre> ["para qué"|--soltar] | recursos | plan | perfil | preparar | confianza [carpeta] | gasto [días] | verifica [ID] [--solo nombre] | claim <ID> | release <ID> | claims | next | relevo <cuenta> | decide "título" --pregunta … --opcion … --foto … | entrega <ID> --que … --mirar … --foto … | trabajo "título" --log … --salida … | guarda "qué queda" | respuestas | corregido <n.º> "qué" | ahora "en qué estás" | abre <proyecto> ["encargo"] [--autonomo] | skills-busca "tema" | skills-instala <autor/repo@skill> | statusline | hook | version', { version: VERSION }) + '\n'
 if (process.argv.slice(3).some((a) => /^(--help|-h|--ayuda|\/\?)$/i.test(a))) void loadLang().then(() => process.stdout.write(usage()[cmd] ? t('Uso: {usage}', { usage: usage()[cmd] }) + '\n' : generalUsage()))
 else if (cmd === 'statusline') statusline(arg)
 else if (cmd === 'install-statusline' || cmd === 'uninstall-statusline' || cmd === 'statusline-state') manage(cmd, arg)
@@ -1375,6 +1434,7 @@ else if (cmd === 'skills-es') void skillsEsCmd(process.argv.slice(3))
 else if (cmd === 'skills-busca' || cmd === 'skills-instala') void skillsFindCmd(cmd, process.argv.slice(3))
 else if (cmd === 'llevar-skills' || cmd === 'devolver-skills') void moveSkillsCmd(cmd, process.argv.slice(3))
 else if (cmd === 'recuerda') void rememberCmd(process.argv.slice(3))
+else if (cmd === 'abre') void openProjectCmd(process.argv.slice(3))
 else if (cmd === 'terminado') void finishedCmd(process.argv.slice(3))
 else if (cmd === 'pausa' || cmd === 'sigue') void pauseCmd(cmd, process.argv.slice(3))
 else if (cmd === 'rumbo') void courseCmd()

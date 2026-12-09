@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { duplicateWindowsToClose, idleBackgroundToStop, idleWindowsToClose, strayWindowsToClose, type TidyAccount } from '../src/core/tidy'
+import { closableChat } from '../src/core/ptyproto'
 
 const now = new Date(2026, 10, 13, 12, 40).getTime()
 const min = 60_000
@@ -18,6 +19,19 @@ describe('closing the windows nobody uses in a wheel (EV111)', () => {
     expect(idleWindowsToClose(wheel, [acc('claude1', { backAt: now + 30 * min })], now)).toEqual([])
     expect(idleWindowsToClose(wheel, [acc('claude1', {}, { working: true })], now)).toEqual([])
     expect(idleWindowsToClose(wheel, [acc('claude1', {}, { lastActivityAt: now - 5 * min })], now)).toEqual([])
+  })
+
+  it('EV215: never a window or session where the user wrote and only the limit answered (22-11: the request was lost)', () => {
+    expect(idleWindowsToClose(wheel, [acc('claude1')], now)).toHaveLength(1)
+    expect(idleWindowsToClose(wheel, [acc('claude1', {}, { unanswered: true })], now)).toEqual([])
+    const bg = { kind: 'background', shortId: 'abc', pid: undefined }
+    expect(idleBackgroundToStop(wheel, [acc('claude1', {}, bg)], now)).toHaveLength(1)
+    expect(idleBackgroundToStop(wheel, [acc('claude1', {}, { ...bg, unanswered: true })], now)).toEqual([])
+    expect(strayWindowsToClose(wheel, [acc('claude1', {}, { projectId: 'otro' })], now)).toHaveLength(1)
+    expect(strayWindowsToClose(wheel, [acc('claude1', {}, { projectId: 'otro', unanswered: true })], now)).toEqual([])
+    const two = acc('claude1', { state: 'disponible' }, { unanswered: true })
+    two.sessions.push({ pid: 200, projectId: 'mc', working: false, lastActivityAt: now - 5 * min })
+    expect(duplicateWindowsToClose([two], now)).toEqual([])
   })
 
   it('only windows in the wheel\'s project, of accounts in the wheel, not background sessions nor the ones already closed', () => {
@@ -88,5 +102,15 @@ describe('closing the windows left behind outside the wheel (the user, 14-11 03:
     const two = { mc: wheel.mc, fp: { on: true, order: ['claude1', 'claude6'], holder: 'claude6' } }
     expect(strayWindowsToClose(two, [acc('claude1', { backAt: back }, { projectId: 'iv' })], now)).toHaveLength(1)
     expect(strayWindowsToClose(two, [acc('claude1', { backAt: back }, { projectId: 'fp' })], now)).toEqual([])
+  })
+
+  it('EV216: un chat de dentro de la app solo se cierra por duplicado si lo abrio la app por su cuenta (25-11 16:40)', () => {
+    // Claude 1's chat in Starfall, opened at the user's request (pmc abre), idle while its chat in Mission Control worked:
+    // the app closed it as a second window. A chat of the wheel, a relay or the dispatcher still may be closed.
+    expect(closableChat({}, false)).toBe(false)
+    expect(closableChat(undefined, false)).toBe(false)
+    expect(closableChat({ auto: true }, false)).toBe(true)
+    // Out of usage with its turn given to another (by hand too, as a window opened by hand): as before.
+    expect(closableChat({}, true)).toBe(true)
   })
 })

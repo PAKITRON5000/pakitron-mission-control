@@ -59,6 +59,12 @@ const STOP_ANYWHERE: { re: RegExp; neg?: false }[] = [
   { re: /\bno (?:sigas|sigais|continues|continueis|trabajes mas|hagas nada mas|toques nada mas)\s*(?:[.!?…,;]|$)/, neg: false },
   { re: /\b(?:no hagas nada|no toques nada|espera|esperad|quedate quieto)\b[^.!?]{0,40}\bhasta que (?:te|os) (?:avise|diga)\b/, neg: false },
   { re: /\bya basta\b|\b(?:suficiente|ya esta|ya vale|es todo) por hoy\b/ },
+  // 20-11: «si has terminado para», «cuando acabes, para.» (para al final, tras «terminar»; no «para que…»)
+  { re: /\b(?:si (?:ya )?(?:has|habeis|hayas|hayais) (?:terminado|acabado)|cuando (?:termines|acabes|termineis|acabeis)|al (?:terminar|acabar))\b[^.!?]{0,30}?[\s,;:]+(?:para|paras|parad|parate|paraos)(?:\s+ya)?\s*(?:[.!?…,;]|$)/ },
+  // 24-11 (the user, to claude2: «Cuando termines todo lo que te he pedido, paras aunque te diga mission control lo
+  // contrario… así sigue el otro con starfall»): «paras» followed by more words, and «aunque te diga mission control».
+  { re: /\b(?:cuando (?:termines|acabes|termineis|acabeis)|al (?:terminar|acabar))\b[^.!?]{0,40}?\b(?:paras|parad|parate|paraos|te paras|os parais)\b/ },
+  { re: /\b(?:paras|para|parad|parate|paraos)\b[^.!?]{0,20}\baunque (?:te|os) (?:diga|digan|pida|pidan) (?:mission control|la app|el gancho)\b/ },
   // English, for the app in English.
   { re: /^\s*(?:stop|pause|hold on)\b/ },
   { re: /\b(?:please|can you|could you|you can|you should|i want you to|i need you to|now)\s+(?:stop|pause|take a break)\b/ },
@@ -281,12 +287,23 @@ export function lastUserPrompt(transcript?: string): string | undefined {
       try { readSync(fd, buf, 0, len, size - len) } finally { closeSync(fd) }
       const lines = buf.toString('utf8').split('\n')
       // The first line may be cut in half; it is only trusted when the whole file was read.
+      // 20-11: a message the user sends while the session works goes in as a `queued_command` attachment (not a user row),
+      // and the last-prompt rows written after it still carry the turn's prompt: a last-prompt row is kept as the answer
+      // only until the row that started the turn is reached; a human message queued after that start wins over it.
+      let lastPrompt: string | undefined
       for (let n = lines.length - 1; n >= (len < size ? 1 : 0); n--) {
         const line = lines[n]
         if (line.includes('"type":"last-prompt"')) {
           let row: any
           try { row = JSON.parse(line) } catch { continue }
-          if (row.type === 'last-prompt' && typeof row.lastPrompt === 'string' && row.lastPrompt && !row.lastPrompt.trimStart().startsWith('<')) return row.lastPrompt
+          if (lastPrompt === undefined && row.type === 'last-prompt' && typeof row.lastPrompt === 'string' && row.lastPrompt && !row.lastPrompt.trimStart().startsWith('<')) lastPrompt = row.lastPrompt
+          continue
+        }
+        if (line.includes('"queued_command"')) {
+          let row: any
+          try { row = JSON.parse(line) } catch { continue }
+          const a = row.type === 'attachment' ? row.attachment : undefined
+          if (a?.type === 'queued_command' && typeof a.prompt === 'string' && a.prompt && (a.origin?.kind ?? 'human') === 'human' && !a.prompt.trimStart().startsWith('<')) return a.prompt
           continue
         }
         if (!line.includes('"type":"user"')) continue
@@ -294,9 +311,12 @@ export function lastUserPrompt(transcript?: string): string | undefined {
         try { row = JSON.parse(line) } catch { continue }
         if (row.type !== 'user' || row.isMeta) continue
         const c = row.message?.content
-        const text = typeof c === 'string' ? c : Array.isArray(c) && !c.some((b: any) => b.type === 'tool_result') ? c.filter((b: any) => b.type === 'text').map((b: any) => b.text).join(' ') : ''
+        if (Array.isArray(c) && c.some((b: any) => b.type === 'tool_result')) continue
+        if (lastPrompt !== undefined) return lastPrompt
+        const text = typeof c === 'string' ? c : Array.isArray(c) ? c.filter((b: any) => b.type === 'text').map((b: any) => b.text).join(' ') : ''
         if (text && !text.trimStart().startsWith('<')) return text
       }
+      if (lastPrompt !== undefined) return lastPrompt
       if (len >= size) break
     }
   } catch { /* no transcript */ }

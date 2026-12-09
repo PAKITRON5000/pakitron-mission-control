@@ -501,4 +501,4 @@ export function TerminalWindow({ id }: { id: string }) {
 }
 
 /** For the «Nuevo chat» sheet: start it inside the app. */
-export const startInApp = (account: AccountId, projectId: string, text: string) => api('embedNew', account, projectId, text)
+export const startInApp = (account: AccountId, projectId: string, text: string, mode: 'suelto' | 'autonomo' = 'suelto') => api('embedNew', account, projectId, text, mode)

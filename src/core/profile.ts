@@ -527,6 +527,23 @@ export const pmcSkill = (): string => [
   t('- Si el usuario te pide que pares (con las palabras que sea) y el aviso de Mission Control insiste en que sigas: `pmc pausa "lo que te pidió"`, guarda lo tuyo y termina. Solo esta ventana queda en pausa; cuando te diga que sigas, `pmc sigue`.'),
   t('- Si la tarea pide algo que ninguna skill instalada cubre: `pmc skills-busca "tema en inglés"` y, si una sirve de verdad, `pmc skills-instala autor/repo@skill`. Va solo a este proyecto y solo pone las fiables (más de mil instalaciones); las que el usuario quitó no vuelven.'),
   '',
+  // 17-11 (the user: «gestionen bien los créditos… resultados óptimos… reforzando también los puntos débiles de los
+  // claude, todo solo por usar esta app»). One line of it goes into every session (coord.ts › protocolText).
+  t('## Gastar menos y hacerlo mejor'),
+  t('- Antes de hacer, mira si ya está hecho: «No rehacer» del relevo, `git log`, la tarea. Rehacer lo que otra cuenta ya hizo es lo que más gasta.'),
+  t('- Busca antes de leer: Grep o Glob para dar con el sitio, y lee solo ese trozo. No releas un archivo que ya tienes delante ni leas enteros registros o documentos largos.'),
+  // 17-11 (the user asked to look at Ponytail, graphify and agent skills): Ponytail's decision ladder, without its plugin
+  // (always-on «write less» in every session would fight the projects that ask for rich, spectacular work).
+  t('- Antes de escribir código: ¿hace falta de verdad? ¿ya hay algo en el proyecto que lo haga? ¿lo da el lenguaje o una biblioteca que ya se usa? Entonces, lo mínimo que funcione, sin capas ni opciones «por si acaso». (Si el usuario pide algo vistoso o completo, eso es lo que hace falta.)'),
+  // graphify, on demand only (the accounts' CLAUDE.md say so too): a code-only map, built by the app without any model.
+  t('- En un proyecto de código grande que no conoces y que tiene su mapa (carpeta `graphify-out/`), oriéntate con `graphify explain "Nombre"` (qué es y con qué se conecta) o `graphify path "A" "B"` antes de abrir archivos. Con un nombre concreto, Grep es igual de rápido.'),
+  t('- Las llamadas que no dependen entre sí, juntas en el mismo paso. La salida larga de una orden, filtrada (las últimas líneas, lo que coincide), no entera.'),
+  t('- Cambia con Edit lo que cambia; reescribir un archivo entero gasta el doble y arrastra errores.'),
+  t('- Un error que no entiendes: lee el mensaje entero y el registro antes de probar otra cosa. Cambiar a ciegas cuesta más que mirar.'),
+  t('- Lo que puedas decidir tú, decídelo y dilo; pregunta solo lo que es del usuario (`pmc decide`) y sigue con otra cosa mientras.'),
+  t('- No des por hecho lo que no has visto funcionar: pruébalo (`pmc verifica`), mira la captura y di lo que quedó sin probar.'),
+  t('- Al usuario, respuestas cortas: lo que hiciste, lo que falta y lo que necesitas de él. El resto ya lo ve en Mission Control.'),
+  '',
   t('## Cerrar'),
   t('- `pmc verifica EV12`: pasa las comprobaciones del proyecto (`pmc.json`) y deja el resultado en la tarea. Si fallan, arréglalo antes de darla por hecha. Lo que no tenga prueba, dilo en la entrega.'),
   t('- Lo que se ve o se oye: `pmc entrega EV12 --que "qué es, sin tecnicismos" --mirar "qué tiene que mirar para aprobarla" --foto "ruta::qué se ve"` (recorta y amplía la pieza).'),
@@ -613,6 +630,15 @@ export function refreshMarkedAgents(root: string, agents: AgentSpec[]): string[]
     const cur = readFileSync(f, 'utf8')
     const next = agentFile(a)
     if (isMarked(cur) && cur.replace(/\r\n/g, '\n') !== next) { writeFileSync(f, next); out.push(rel) }
+  }
+  // 17-11: the mission-control skill too (it was left as it was written the first time: the pause, pmc skills-busca and
+  // «Gastar menos y hacerlo mejor» never reached the projects already prepared). Only the app's own (marked), as above.
+  const skillRel = '.claude/skills/mission-control/SKILL.md'
+  const sf = join(root, skillRel)
+  if (existsSync(sf)) {
+    const cur = readFileSync(sf, 'utf8')
+    const next = pmcSkill()
+    if (isMarked(cur) && cur.replace(/\r\n/g, '\n') !== next) { writeFileSync(sf, next); out.push(skillRel) }
   }
   return out
 }

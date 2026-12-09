@@ -1,5 +1,5 @@
 import { t } from '../../../core/i18n'
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as RPointerEvent } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as RPointerEvent } from 'react'
 import { motion, AnimatePresence } from 'motion/react'
 import {
   X, MapPin, Circle, MoveUpRight, Hand, PenLine, Square, ExternalLink, FolderOpen, Play, Pause, ChevronLeft, ChevronRight, Camera, Columns2, Maximize, Box, Send, Copy, Check, RotateCcw, PanelRight
@@ -172,7 +172,8 @@ export function Viewer() {
               onTouchStart={(e) => { swipe.current = e.touches.length === 1 ? { x: e.touches[0].clientX, y: e.touches[0].clientY } : undefined }}
               onTouchEnd={(e) => {
                 const s0 = swipe.current; swipe.current = undefined
-                if (!s0 || mode !== 'ver' || draft) return
+                // Pictures handle their own swipe (it has to know whether the picture is zoomed in or not).
+                if (!s0 || mode !== 'ver' || draft || a?.kind === 'image') return
                 const dx = e.changedTouches[0].clientX - s0.x, dy = e.changedTouches[0].clientY - s0.y
                 if (Math.abs(dx) < 60 || Math.abs(dx) < 1.5 * Math.abs(dy)) return
                 if (dx < 0 && idx >= 0 && idx < list.length - 1) setViewer(list[idx + 1])
@@ -190,6 +191,7 @@ export function Viewer() {
                   draft={draft}
                   setDraft={(d) => { setDraft(d); setText('') }}
                   hover={hover}
+                  onNav={draft ? undefined : (dir) => { const j = idx + dir; if (idx >= 0 && j >= 0 && j < list.length) setViewer(list[j]) }}
                 />
               )}
               {a?.kind === 'video' && <VideoStage key={a.id} id={a.id} mode={mode} comments={comments.data ?? []} draft={draft} setDraft={(d) => { setDraft(d); setText('') }} />}
@@ -403,13 +405,21 @@ function Marks({ comments, draft, w, h, s, hover }: { comments: Comment[]; draft
   )
 }
 
-function ImageStage({ id, compareId, split, setSplit, mode, comments, draft, setDraft, hover }: {
-  id: number; compareId?: number; split: number; setSplit: (v: number) => void; mode: Mode; comments: Comment[]; draft?: Draft; setDraft: (d?: Draft) => void; hover?: number
+function ImageStage({ id, compareId, split, setSplit, mode, comments, draft, setDraft, hover, onNav }: {
+  id: number; compareId?: number; split: number; setSplit: (v: number) => void; mode: Mode; comments: Comment[]; draft?: Draft; setDraft: (d?: Draft) => void; hover?: number; onNav?: (dir: 1 | -1) => void
 }) {
   const stage = useRef<HTMLDivElement>(null)
   const [nat, setNat] = useState<{ w: number; h: number }>()
   const [view, setT] = useState({ s: 1, x: 0, y: 0 })
-  const drag = useRef<{ kind: 'pan' | 'draw' | 'split'; sx: number; sy: number; tx: number; ty: number; px?: number; py?: number } | null>(null)
+  const viewRef = useRef(view)
+  viewRef.current = view
+  const drag = useRef<{ kind: 'pan' | 'draw' | 'split'; sx: number; sy: number; tx: number; ty: number; px?: number; py?: number; touch?: boolean } | null>(null)
+  // Fingers on the picture (two of them pinch to zoom), the scale that fits it, and the last tap (two quick taps zoom).
+  const fingers = useRef(new Map<number, { x: number; y: number }>())
+  const pinch = useRef<{ d: number; mx: number; my: number; s: number; x: number; y: number } | null>(null)
+  const fitS = useRef(1)
+  const lastTap = useRef<{ t: number; x: number; y: number } | null>(null)
+  const touchAt = useRef(0)
   const [live, setLiveState] = useState<Draft>()
   // The shape being drawn also lives in a ref: pointer events can arrive faster than renders.
   const liveRef = useRef<Draft>(undefined)
@@ -424,14 +434,27 @@ function ImageStage({ id, compareId, split, setSplit, mode, comments, draft, set
     if (!el || !nat) return
     const r = el.getBoundingClientRect()
     const s = Math.min((r.width - 48) / nat.w, (r.height - 48) / nat.h, 4)
+    fitS.current = s
     setT({ s, x: (r.width - nat.w * s) / 2, y: (r.height - nat.h * s) / 2 })
   }, [nat])
-  useEffect(() => { fit() }, [fit])
+  // Before the browser paints: otherwise the new picture shows for a moment at its real size, over everything (EV217).
+  useLayoutEffect(() => { fit() }, [fit])
   useEffect(() => {
-    const ro = new ResizeObserver(() => fit())
+    // A resize (the side panel, the phone's address bar) fits the picture again only if it was not zoomed in.
+    const ro = new ResizeObserver(() => { if (viewRef.current.s <= fitS.current * 1.02) fit() })
     if (stage.current) ro.observe(stage.current)
     return () => ro.disconnect()
   }, [fit])
+  const zoomAt = (clientX: number, clientY: number, ns: number) => {
+    const r = stage.current!.getBoundingClientRect()
+    const cx = clientX - r.left, cy = clientY - r.top
+    setT((v) => ({ s: ns, x: cx - ((cx - v.x) * ns) / v.s, y: cy - ((cy - v.y) * ns) / v.s }))
+  }
+  const toggleZoom = (clientX: number, clientY: number) => {
+    if (!nat) return
+    if (view.s > fitS.current * 1.05) fit()
+    else zoomAt(clientX, clientY, Math.max(1, fitS.current * 2))
+  }
 
   const toImg = (e: { clientX: number; clientY: number }) => {
     const r = stage.current!.getBoundingClientRect()
@@ -446,16 +469,40 @@ function ImageStage({ id, compareId, split, setSplit, mode, comments, draft, set
     setT({ s: ns, x: cx - ((cx - view.x) * ns) / view.s, y: cy - ((cy - view.y) * ns) / view.s })
   }
   const onDown = (e: RPointerEvent) => {
-    if (!nat || e.button !== 0) return
+    if (!nat || (e.pointerType === 'mouse' && e.button !== 0)) return
+    if (e.pointerType !== 'mouse') touchAt.current = performance.now()
     try { (e.target as Element).setPointerCapture?.(e.pointerId) } catch { /* synthetic or lost pointer */ }
+    fingers.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
+    if (fingers.current.size === 2) {
+      // Second finger: pinch to zoom, whatever the tool (a shape half drawn is dropped).
+      const [f1, f2] = [...fingers.current.values()]
+      const r = stage.current!.getBoundingClientRect()
+      pinch.current = { d: Math.hypot(f1.x - f2.x, f1.y - f2.y) || 1, mx: (f1.x + f2.x) / 2 - r.left, my: (f1.y + f2.y) / 2 - r.top, s: view.s, x: view.x, y: view.y }
+      drag.current = null
+      setLive(undefined)
+      return
+    }
+    if (fingers.current.size > 2) return
     const p = toImg(e)
     if (compareId && Math.abs(p.x - split) < 0.02 / view.s * 10 && mode === 'ver') { drag.current = { kind: 'split', sx: e.clientX, sy: e.clientY, tx: 0, ty: 0 }; return }
-    if (mode === 'ver') { drag.current = { kind: 'pan', sx: e.clientX, sy: e.clientY, tx: view.x, ty: view.y }; return }
+    if (mode === 'ver') { drag.current = { kind: 'pan', sx: e.clientX, sy: e.clientY, tx: view.x, ty: view.y, touch: e.pointerType !== 'mouse' }; return }
     if (!inside(p)) return
     drag.current = { kind: 'draw', sx: e.clientX, sy: e.clientY, tx: 0, ty: 0, px: p.x, py: p.y }
     if (mode === 'pin') setDraft({ x: p.x, y: p.y, shape: 'pin' })
   }
   const onMove = (e: RPointerEvent) => {
+    if (fingers.current.has(e.pointerId)) fingers.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
+    const pz = pinch.current
+    if (pz && fingers.current.size >= 2) {
+      const [f1, f2] = [...fingers.current.values()]
+      const r = stage.current!.getBoundingClientRect()
+      const mx = (f1.x + f2.x) / 2 - r.left, my = (f1.y + f2.y) / 2 - r.top
+      const ns = Math.min(16, Math.max(fitS.current * 0.5, pz.s * (Math.hypot(f1.x - f2.x, f1.y - f2.y) / pz.d)))
+      // The point of the picture that was between the fingers stays between them.
+      const ix = (pz.mx - pz.x) / pz.s, iy = (pz.my - pz.y) / pz.s
+      setT({ s: ns, x: mx - ix * ns, y: my - iy * ns })
+      return
+    }
     const d = drag.current
     if (!d || !nat) return
     if (d.kind === 'pan') setT((o) => ({ ...o, x: d.tx + e.clientX - d.sx, y: d.ty + e.clientY - d.sy }))
@@ -473,9 +520,35 @@ function ImageStage({ id, compareId, split, setSplit, mode, comments, draft, set
       })
     }
   }
-  const onUp = () => {
+  const onUp = (e: RPointerEvent) => {
+    fingers.current.delete(e.pointerId)
+    if (pinch.current) {
+      if (fingers.current.size >= 2) return
+      pinch.current = null
+      drag.current = null
+      lastTap.current = null
+      if (view.s < fitS.current) { fit(); return }
+      // One finger still down: it goes on moving the picture from where it is.
+      const rest = [...fingers.current.values()][0]
+      if (rest && mode === 'ver') drag.current = { kind: 'pan', sx: rest.x, sy: rest.y, tx: view.x, ty: view.y, touch: true }
+      return
+    }
     const d = drag.current
     drag.current = null
+    if (d?.kind === 'pan' && d.touch) {
+      const dx = e.clientX - d.sx, dy = e.clientY - d.sy
+      if (Math.hypot(dx, dy) < 10) {
+        // Two quick taps: zoom in there, or back to fit.
+        const now = performance.now(), lt = lastTap.current
+        if (lt && now - lt.t < 320 && Math.hypot(e.clientX - lt.x, e.clientY - lt.y) < 40) { lastTap.current = null; toggleZoom(e.clientX, e.clientY) }
+        else lastTap.current = { t: now, x: e.clientX, y: e.clientY }
+      } else if (view.s <= fitS.current * 1.02) {
+        // Not zoomed in: a sideways swipe goes to the next or previous one; anything else puts the picture back.
+        if (onNav && Math.abs(dx) > 60 && Math.abs(dx) > 1.5 * Math.abs(dy)) onNav(dx < 0 ? 1 : -1)
+        else fit()
+      }
+      return
+    }
     const live = liveRef.current
     if (d?.kind === 'draw' && live) {
       const tooSmall = live.shape === 'rect' ? Math.abs(live.geom!.x2! - live.x!) < 0.01 || Math.abs(live.geom!.y2! - live.y!) < 0.01 : live.shape === 'pen' ? (live.geom?.pts?.length ?? 0) < 3 : live.shape === 'circle' ? (live.geom?.r ?? 0) < 0.005 : Math.hypot((live.x! - live.geom!.x2!), (live.y! - live.geom!.y2!)) < 0.01
@@ -493,16 +566,20 @@ function ImageStage({ id, compareId, split, setSplit, mode, comments, draft, set
       onPointerDown={onDown}
       onPointerMove={onMove}
       onPointerUp={onUp}
+      onPointerCancel={onUp}
       onDoubleClick={(e) => {
-        if (mode !== 'ver' || !nat) return
-        const r = stage.current!.getBoundingClientRect()
-        const cx = e.clientX - r.left, cy = e.clientY - r.top
-        const ns = view.s < 0.99 ? 1 : Math.min((r.width - 48) / nat.w, (r.height - 48) / nat.h)
-        if (ns === 1) setT({ s: 1, x: cx - ((cx - view.x) * 1) / view.s, y: cy - ((cy - view.y) * 1) / view.s })
-        else fit()
+        // On a phone the two taps are handled above (a double tap would otherwise zoom twice).
+        if (mode !== 'ver' || !nat || performance.now() - touchAt.current < 800) return
+        toggleZoom(e.clientX, e.clientY)
       }}
     >
-      <div className="absolute left-0 top-0" style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.s})`, transformOrigin: '0 0', width: nat?.w, height: nat?.h }}>
+      {!nat && (
+        // While the full picture loads, its small preview (already loaded by the strip below), fitted and blurred.
+        <div className="absolute inset-6 pointer-events-none">
+          <img src={thumbUrl(id, 160)} alt="" draggable={false} className="w-full h-full object-contain" style={{ filter: 'blur(8px)', opacity: 0.55 }} onError={(e) => { e.currentTarget.style.visibility = 'hidden' }} />
+        </div>
+      )}
+      <div className="absolute left-0 top-0" style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.s})`, transformOrigin: '0 0', width: nat?.w, height: nat?.h, visibility: nat ? 'visible' : 'hidden' }}>
         <img
           src={fileUrl(id)}
           alt=""

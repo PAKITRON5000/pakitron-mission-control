@@ -103,4 +103,19 @@ describe('subagents the app wrote', () => {
     expect(readdirSync(root).sort()).toEqual(before)
     expect(refreshMarkedAgents(root, detectProfile(root, []).agents)).toEqual([])
   })
+
+  it('17-11: the mission-control skill is brought up to date too, unless it was edited by hand', async () => {
+    const { refreshMarkedAgents, pmcSkill } = await import('../src/core/profile')
+    const root = mkdtempSync(join(tmpdir(), 'pmc-skill-'))
+    prepareProject(detectProfile(root, []))
+    const sk = join(root, '.claude/skills/mission-control/SKILL.md')
+    // As an older version wrote it: without «Gastar menos y hacerlo mejor».
+    writeFileSync(sk, readFileSync(sk, 'utf8').replace(/## Gastar menos y hacerlo mejor[\s\S]*?\n\n/, ''))
+    expect(readFileSync(sk, 'utf8')).not.toContain('Gastar menos')
+    expect(refreshMarkedAgents(root, detectProfile(root, []).agents)).toEqual(['.claude/skills/mission-control/SKILL.md'])
+    expect(readFileSync(sk, 'utf8')).toBe(pmcSkill())
+    writeFileSync(sk, 'la mía, sin marca')
+    expect(refreshMarkedAgents(root, detectProfile(root, []).agents)).toEqual([])
+    expect(readFileSync(sk, 'utf8')).toBe('la mía, sin marca')
+  })
 })

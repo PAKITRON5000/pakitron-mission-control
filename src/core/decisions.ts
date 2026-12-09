@@ -21,7 +21,7 @@ function row(r: any): Decision {
     askedBy: r.asked_by ?? undefined, taskExtId: r.task_ext_id ?? undefined, priority: r.priority, status: r.status,
     choice: r.choice ?? undefined, note: r.note ?? undefined, instructionId: r.instruction_id ?? undefined,
     createdAt: r.created_at, updatedAt: r.updated_at, decidedAt: r.decided_at ?? undefined,
-    defaultChoice: r.default_choice ?? undefined, waitUntil: r.wait_until ?? undefined
+    defaultChoice: r.default_choice ?? undefined, waitUntil: r.wait_until ?? undefined, askedSession: r.asked_session ?? undefined
   }
 }
 
@@ -35,6 +35,8 @@ export interface NewDecision {
   /** A path, or a path with what it is and what it is for. On the CLI: "ruta::qué es::para qué momento". */
   images?: (string | { path: string; caption?: string; group?: string })[]
   askedBy?: AccountId
+  /** 17-11: the session (window) of `askedBy` that asked: its answer goes to that one while it lives. */
+  askedSession?: string
   taskExtId?: string
   priority?: number
   /** The same key updates the open decision instead of adding another (a Claude asking again after a new capture). */
@@ -129,7 +131,7 @@ export function addDecision(db: DB, d: NewDecision, now = Date.now()): Decision 
     id = open.id
     db.prepare('UPDATE decisions SET title = ?, question = ?, context = ?, options = ?, asked_by = COALESCE(?, asked_by), task_ext_id = COALESCE(?, task_ext_id), priority = ?, updated_at = ? WHERE id = ?')
       .run(d.title, d.question ?? '', d.context ?? '', options, d.askedBy ?? null, d.taskExtId ?? null, prio, now, id)
-    db.prepare('UPDATE decisions SET default_choice = ?, wait_until = ? WHERE id = ?').run(def ?? null, until, id)
+    db.prepare('UPDATE decisions SET default_choice = ?, wait_until = ?, asked_session = COALESCE(?, asked_session) WHERE id = ?').run(def ?? null, until, d.askedSession ?? null, id)
   } else {
     // An answered decision with the same key is asked again as a new one: the key moves to the new row.
     if (d.dedupe) db.prepare('UPDATE decisions SET dedupe = NULL WHERE project_id = ? AND dedupe = ?').run(d.projectId, d.dedupe)
@@ -137,6 +139,7 @@ export function addDecision(db: DB, d: NewDecision, now = Date.now()): Decision 
       .prepare('INSERT INTO decisions(project_id, title, question, context, options, asked_by, task_ext_id, priority, dedupe, created_at, updated_at, default_choice, wait_until) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
       .run(d.projectId, d.title, d.question ?? '', d.context ?? '', options, d.askedBy ?? null, d.taskExtId ?? null, prio, d.dedupe ?? null, now, now, def ?? null, until)
     id = Number(r.lastInsertRowid)
+    if (d.askedSession) db.prepare('UPDATE decisions SET asked_session = ? WHERE id = ?').run(d.askedSession, id)
     addEvent(db, { projectId: d.projectId, at: now, account: d.askedBy, kind: 'decision', title: `${d.askedBy ? t('Claude {n} pregunta', { n: d.askedBy.slice(6) }) : t('Decisión pendiente')}: ${d.title}`, detail: d.question, source: 'Mission Control', ref: `dec:${id}` })
   }
   if (d.images?.length) db.prepare('UPDATE decisions SET images = ? WHERE id = ?').run(JSON.stringify(keepImages(id, d.images)), id)
@@ -222,7 +225,8 @@ export function answerDecision(db: DB, project: ProjectConfig, id: number, a: { 
   const holder = taskHolder(db, project.id, d.taskExtId, now)
   const to = holder && holder !== d.askedBy ? holder : d.askedBy
   const body = answerText(d, a.choice, a.note, status, reactions) + (to !== d.askedBy && d.askedBy ? t(' (La preguntó {asker}; te llega a ti porque ahora llevas {task}.)', { asker: d.askedBy, task: d.taskExtId }) : '')
-  const ins = addInstruction(db, { projectId: project.id, kind: 'mensaje', body, target: to })
+  // 17-11: to the very window that asked (another session of the same account opening meanwhile took #184's answer).
+  const ins = addInstruction(db, { projectId: project.id, kind: 'mensaje', body, target: to, session: to === d.askedBy ? d.askedSession : undefined })
   db.prepare('UPDATE decisions SET status = ?, choice = ?, note = ?, reactions = ?, instruction_id = ?, decided_at = ?, updated_at = ? WHERE id = ?')
     .run(status, a.choice ?? null, a.note?.trim() || null, reactions ? JSON.stringify(reactions) : null, ins.id, now, now, id)
   const opt = d.options.find((o) => o.id === a.choice)

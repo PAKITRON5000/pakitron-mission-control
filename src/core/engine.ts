@@ -291,6 +291,7 @@ export function buildAgents(input: AgentsInput): AgentCard[] {
         s.lastPrompt = tail.lastPrompt
         s.branch = tail.branch
         s.rateLimited = tail.rateLimited
+        if (tail.unanswered) s.unanswered = true
         if (tail.noCredit) s.noCredit = true
         if (tail.limit) talkLimits.push(tail.limit)
       }

@@ -120,13 +120,15 @@ export interface NewInstruction {
   target?: AccountId
   commentId?: number
   assetId?: number
+  /** 17-11: for this session (window) of the target only, while it lives (coord.ts › pendingInstructions). */
+  session?: string
 }
 
 export function addInstruction(db: DB, i: NewInstruction): Instruction {
   const now = Date.now()
   const r = db
-    .prepare('INSERT INTO instructions(project_id, kind, body, target, status, comment_id, asset_id, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?)')
-    .run(i.projectId, i.kind, i.body, i.target ?? null, 'guardada', i.commentId ?? null, i.assetId ?? null, now, now)
+    .prepare('INSERT INTO instructions(project_id, kind, body, target, status, comment_id, asset_id, created_at, updated_at, session) VALUES(?,?,?,?,?,?,?,?,?,?)')
+    .run(i.projectId, i.kind, i.body, i.target ?? null, 'guardada', i.commentId ?? null, i.assetId ?? null, now, now, i.session ?? null)
   const id = Number(r.lastInsertRowid)
   if (!i.commentId) {
     addEvent(db, { projectId: i.projectId, at: now, account: i.target, kind: 'instruccion', title: t('Has escrito ({v0}): «{v1}»', { v0: KIND_LABEL[i.kind].toLowerCase(), v1: i.body.slice(0, 140) }), source: 'Mission Control', ref: `ins:${id}` })

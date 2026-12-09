@@ -13,6 +13,7 @@ import { EmbeddedGrid, SessionsWhere, hasTerminals, startInApp } from '../compon
 import { NoteBox } from '../components/Dock'
 import { usePhone } from '../components/PhoneShell'
 import { useDraft } from '../lib/draft'
+import { tabOrder } from '../../../core/tabs'
 
 export interface Chat {
   sessionId: string
@@ -296,15 +297,21 @@ function NewChat({ onClose, inApp }: { onClose: () => void; inApp?: boolean }) {
   // EV183: from the phone too (the PC opens it there; the phone follows it as a conversation).
   const [here, setHere] = useState(Boolean(inApp) || state?.settings.sessionsWhere !== 'ventana')
   const terminals = hasTerminals()
-  const start = async () => {
+  // EV219 (the user, 9-12): which project the chat is for, chosen here; first, the one in sight.
+  const [proj, setProj] = useState(state?.activeProjectId)
+  const projects = tabOrder(state?.projects ?? [])
+  // 24-11 (the user): «Abrir chat» is for one-off requests (when it is done, Mission Control lets it stop); «Abrir chat
+  // autónomo» works the project's queue until its usage runs out (core/chatmode.ts).
+  const start = async (mode: 'suelto' | 'autonomo') => {
+    const said = text.trim() || (mode === 'autonomo' && !(here && terminals) ? 'sigue' : '')
     try {
-      if (here && terminals && state?.activeProjectId) {
-        const r = await startInApp(who, state.activeProjectId, text.trim()) as { id: string }
+      if (here && terminals && proj) {
+        const r = await startInApp(who, proj, said, mode) as { id: string }
         setText('')
         window.location.hash = `#/chats/${encodeURIComponent('pty:' + r.id)}`
-        toast(t('Abierto dentro de la app'))
+        toast(mode === 'autonomo' ? t('Abierto dentro de la app, en autónomo') : t('Abierto dentro de la app'))
       } else {
-        await api('chatNew', who, state?.activeProjectId, text.trim(), here ? 'app' : 'ventana')
+        await api('chatNew', who, proj, said, here ? 'app' : 'ventana', mode)
         setText('')
         toast(here ? t('Abierto dentro de la app del PC: aparecerá aquí en unos segundos') : t('Abierto en el PC: aparecerá aquí en unos segundos'))
       }
@@ -327,6 +334,16 @@ function NewChat({ onClose, inApp }: { onClose: () => void; inApp?: boolean }) {
           {whoCard && <span style={{ color: STATE_META[whoCard.state].color }}> · {STATE_META[whoCard.state].label}</span>}
           {whoCard?.state === 'sin-uso' && whoCard.usage.activeLimit && <span className="c3"> · {t('vuelve {v0}', { v0: whenFull(whoCard.usage.activeLimit.resetsAt, Date.now()) })}</span>}
         </div>
+        {projects.length > 1 && (
+          <div className="flex items-center gap-2 t-small c2 flex-wrap" role="radiogroup" aria-label={t('Para qué proyecto')}>
+            <span>{t('Proyecto:')}</span>
+            {projects.map((p) => (
+              <button key={p.id} role="radio" aria-checked={proj === p.id} className={`chip ${proj === p.id ? 'on' : ''}`} onClick={() => setProj(p.id)}>
+                <span className="dot" style={{ background: p.color }} />{p.name}
+              </button>
+            ))}
+          </div>
+        )}
         <textarea rows={4} autoFocus value={text} onChange={(e) => setText(e.target.value)} placeholder={here && terminals ? t('¿Qué quieres que haga? (o déjalo vacío y escríbele en su terminal)') : t('¿Qué quieres que haga?')} />
         <div className="flex items-center gap-2 t-small c2">
           <span>{t('Dónde:')}</span>
@@ -335,7 +352,13 @@ function NewChat({ onClose, inApp }: { onClose: () => void; inApp?: boolean }) {
             <button className={!here ? 'on' : ''} onClick={() => setHere(false)}>{t('En su ventana')}</button>
           </span>
         </div>
-        <button className="m-primary" disabled={!(here && terminals) && !text.trim()} onClick={() => void start()}>{t('Empezar')}</button>
+        <div className="flex gap-2">
+          <button className="m-primary" style={{ flex: 1 }} disabled={!(here && terminals) && !text.trim()} onClick={() => void start('suelto')}
+            title={t('Para algo concreto: cuando acabe, para y Mission Control no le pide que siga')}>{t('Abrir chat')}</button>
+          <button className="m-primary" style={{ flex: 1 }} onClick={() => void start('autonomo')}
+            title={t('Sigue con las tareas de este proyecto hasta quedarse sin uso, con relevos')}>{t('Abrir chat autónomo')}</button>
+        </div>
+        <div className="t-small c3">{t('«Abrir chat»: para algo concreto; al acabar, para. «Autónomo»: sigue con las tareas del proyecto hasta quedarse sin uso.')}</div>
       </div>
     </div>
   )

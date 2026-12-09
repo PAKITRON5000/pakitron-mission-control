@@ -7,7 +7,14 @@ export const KEEP_IF_BACK_MS = 45 * 60_000
 export const IDLE_BEFORE_CLOSE_MS = 15 * 60_000
 
 export interface TidyChain { on: boolean; order: string[]; holder?: string; outgoing?: string }
-export interface TidySession { pid?: number; kind?: string; projectId?: string; working: boolean; lastActivityAt?: number; shortId?: string }
+export interface TidySession { pid?: number; kind?: string; projectId?: string; working: boolean; lastActivityAt?: number; shortId?: string; /** EV215: the user wrote in it and only the limit answered. */ unanswered?: boolean }
+
+/**
+ * EV215 (22-11: the user wrote to Claude 6 out of usage, the limit answered, the wheel closed that window 16 min later and
+ * at 02:30 gave the turn in a new one: the request was lost). A window or session holding a message of the user that
+ * nothing answered is never closed: when its account gets usage back, the wheel types the turn into that conversation.
+ */
+const keep = (s: TidySession, now: number): boolean => s.working || Boolean(s.unanswered) || now - (s.lastActivityAt ?? 0) < IDLE_BEFORE_CLOSE_MS
 export interface TidyAccount { id: string; state: string; backAt?: number; sessions: TidySession[] }
 
 export function idleWindowsToClose(chains: Record<string, TidyChain | undefined>, accounts: TidyAccount[], now: number, done = new Set<number>()): { projectId: string; account: string; pid: number; backAt: number }[] {
@@ -19,7 +26,7 @@ export function idleWindowsToClose(chains: Record<string, TidyChain | undefined>
       if (!a.backAt || a.backAt - now < KEEP_IF_BACK_MS) continue
       for (const s of a.sessions) {
         if (!s.pid || s.kind === 'background' || s.projectId !== projectId || done.has(s.pid)) continue
-        if (s.working || now - (s.lastActivityAt ?? 0) < IDLE_BEFORE_CLOSE_MS) continue
+        if (keep(s, now)) continue
         out.push({ projectId, account: a.id, pid: s.pid, backAt: a.backAt })
       }
     }
@@ -41,7 +48,7 @@ export function idleBackgroundToStop(chains: Record<string, TidyChain | undefine
       if (!a.backAt || a.backAt - now < KEEP_IF_BACK_MS) continue
       for (const s of a.sessions) {
         if (s.kind !== 'background' || !s.shortId || s.projectId !== projectId || done.has(s.shortId)) continue
-        if (s.working || now - (s.lastActivityAt ?? 0) < IDLE_BEFORE_CLOSE_MS) continue
+        if (keep(s, now)) continue
         out.push({ projectId, account: a.id, shortId: s.shortId, backAt: a.backAt })
       }
     }
@@ -73,7 +80,7 @@ export function strayWindowsToClose(chains: Record<string, TidyChain | undefined
     for (const s of a.sessions) {
       if (!s.pid || s.kind === 'background' || done.has(s.pid) || out.some((o) => o.pid === s.pid)) continue
       if (why === 'otro-proyecto' && s.projectId && wheels.includes(s.projectId)) continue
-      if (s.working || now - (s.lastActivityAt ?? 0) < IDLE_BEFORE_CLOSE_MS) continue
+      if (keep(s, now)) continue
       out.push({ projectId: s.projectId, account: a.id, pid: s.pid, backAt: a.backAt, why })
     }
   }
@@ -91,9 +98,9 @@ export function duplicateWindowsToClose(accounts: TidyAccount[], now: number, do
   for (const a of accounts) {
     const wins = a.sessions.filter((s) => s.pid && s.kind !== 'background')
     if (wins.length < 2) continue
-    const keep = [...wins].sort((x, y) => Number(y.working) - Number(x.working) || (y.lastActivityAt ?? 0) - (x.lastActivityAt ?? 0))[0]
+    const newest = [...wins].sort((x, y) => Number(y.working) - Number(x.working) || (y.lastActivityAt ?? 0) - (x.lastActivityAt ?? 0))[0]
     for (const s of wins) {
-      if (s === keep || s.working || done.has(s.pid!) || now - (s.lastActivityAt ?? 0) < IDLE_BEFORE_CLOSE_MS) continue
+      if (s === newest || done.has(s.pid!) || keep(s, now)) continue
       out.push({ projectId: s.projectId, account: a.id, pid: s.pid! })
     }
   }
