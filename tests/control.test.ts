@@ -73,7 +73,10 @@ describe('mission control 0.8', async () => {
     const tasks = listTasks(db, 'game')
     const an2 = tasks.find((t) => t.extId === 'AN2')!
     db.prepare('UPDATE tasks SET priority = 0 WHERE id = ?').run(an2.id)
-    const ctx = coord.sessionContext(db, p, 'claude1')
+    // As on an installed PC: «pmc», not the temporary folder's path (longer on a Mac: it filled the package there).
+    process.env.PMC_COMMAND = 'pmc'
+    let ctx: string
+    try { ctx = coord.sessionContext(db, p, 'claude1') } finally { delete process.env.PMC_COMMAND }
     expect(ctx).toContain('Prioridades del usuario')
     expect(ctx).toContain('AN2 · Animaciones del minero [urgente]')
     expect(ctx).toContain('decide "título"')

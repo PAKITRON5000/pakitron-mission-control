@@ -377,9 +377,6 @@ export function protocolText(pmc: string): string {
     tr('Al empezar o cambiar de faena: {pmc} ahora "frase corta". Al cerrar cada bloque: {pmc} guarda "qué has hecho y qué queda" --probado "qué y cómo" --siguiente "el paso concreto" --no-rehacer "lo que ya está", y sigue: con uso y trabajo no termines el turno ni resumas para el usuario (lo ve en Mission Control); que el límite te corte a mitad es lo que quiere.', { pmc }),
     tr('Para que el usuario decida, no te pares: {pmc} decide "título" --pregunta "…" --opcion "A: …" --opcion "B: …" --foto "ruta::qué se ve" --defecto "A" [--espera 12] [--tarea ID] y sigue con otra cosa (la respuesta llega sola, o con {pmc} respuestas).', { pmc }),
     tr('Tareas nuevas: «(tras: ID)» si esperan a otras y el modelo que basta: [sonnet], [opus] o [fable].'),
-    // EV219 (the user, 9-12: «si pido algo a un claude desde un proyecto que no es el suyo, que se abra como si se abriera
-    // desde el suyo»): every session, not only the user's own CLAUDE.md, moves such a request to its project by itself.
-    tr('Lo de otro proyecto, con pmc abre "<proyecto>" "<encargo>", no desde aquí.'),
     tr('Antes de dar algo por hecho: {pmc} verifica <ID> (si falla, arréglalo; lo que no tenga prueba, dilo). Lo que se ve o se oye: {pmc} entrega <ID> --que "…" --mirar "…" --foto "ruta::qué se ve".', { pmc }),
     tr('Antes de algo pesado (Unity, Blender, la gráfica): {pmc} recursos y {pmc} recurso <unity|gpu|build> "para qué" (--soltar al acabar); si el usuario juega o edita vídeo, no lo lances. Más de 5 min: {pmc} trabajo "título" --log … --salida …', { pmc }),
     // EV32 (13-11): 0 calls in 7 days in two projects after asking for them; Claude Code itself tells each session to
@@ -773,6 +770,10 @@ export function sessionContext(db: DB, project: ProjectConfig, account: AccountI
   const busy = others.filter((c) => out_.get(c.account) !== 'sin-uso')
   if (busy.length) opt(tr('No toques (las tienen otras cuentas que pueden seguir): {list}.', { list: busy.map((c) => `${c.taskKey} (${c.account})`).join(', ') }), 5)
   if (parked.length) opt(tr('Reservadas por cuentas sin uso, que puedes seguir con relevo: {list}.', { list: parked.map((c) => `${c.taskKey} (${c.account})`).join(', ') }), 6)
+  // EV219 (the user, 9-12: «si pido algo a un claude desde un proyecto que no es el suyo, que se abra como si se abriera
+  // desde el suyo»): every session, not only the user's own CLAUDE.md, moves such a request to its project by itself.
+  // It can go before the user's priorities when the package is full (on a Mac the test's pmc path is longer).
+  opt(tr('Lo de otro proyecto, con pmc abre "<proyecto>" "<encargo>", no desde aquí.'), 4)
   out.push(protocolText(pmcCommand()))
   const fit = fitPackage(out, (s) => drop.get(s) ?? 0)
   return (fit[0].startsWith('Mission Control') ? '' : 'Mission Control: ') + fit.join('\n')
@@ -823,6 +824,9 @@ export function accountsOut(file = join(paths.root(), 'team.json')): Set<string>
 
 /** How a session is told to run pmc: the bare word once the app has left its launchers on the PATH (core/shim.ts). */
 export function pmcCommand(): string {
+  // 09-12: the tests say «pmc», as an installed PC does; with the full path of a temporary folder (longer on a Mac) the
+  // startup package went over its limit and left out the user's priorities only there.
+  if (process.env.PMC_COMMAND) return process.env.PMC_COMMAND
   const mjs = join(paths.binDir(), 'pmc.mjs')
   if (shimReady(mjs)) return 'pmc'
   const runner = nodeRunner()
